@@ -814,8 +814,8 @@ pub unsafe fn instr_0F22(r: i32, creg: i32) {
                 let old_cr4 = *cr.offset(4);
                 *cr.offset(4) = data;
                 if data & CR4_PAE != 0
-                    && 0 != (old_cr4 ^ data) & (CR4_PAE | CR4_PGE | CR4_PSE | CR4_SMEP)
-                    && *cr.offset(0) & CR0_PG != 0
+                    && !long_mode_enabled()
+                    && 0 != (*cr.offset(4) ^ data) & (CR4_PGE | CR4_PSE | CR4_SMEP)
                 {
                     load_pdpte(*cr.offset(3));
                 }
