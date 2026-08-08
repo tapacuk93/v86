@@ -165,6 +165,7 @@ pub const PAGE_TABLE_ACCESSED_MASK: i32 = 1 << 5;
 pub const PAGE_TABLE_DIRTY_MASK: i32 = 1 << 6;
 pub const PAGE_TABLE_PSE_MASK: i32 = 1 << 7;
 pub const PAGE_TABLE_GLOBAL_MASK: i32 = 1 << 8;
+/// nx/xd, only present in the 64-bit entries of pae paging
 pub const PAGE_TABLE_NX_MASK: u64 = 1 << 63;
 pub const MMAP_BLOCK_BITS: i32 = 17;
 pub const MMAP_BLOCK_SIZE: i32 = 1 << MMAP_BLOCK_BITS;
@@ -237,11 +238,21 @@ pub const IA32_MISC_ENABLE: i32 = 0x1A0;
 pub const IA32_PAT: i32 = 0x277;
 pub const IA32_RTIT_CTL: i32 = 0x570;
 pub const MSR_PKG_C2_RESIDENCY: i32 = 0x60D;
+pub const IA32_EFER: i32 = 0xC0000080u32 as i32;
 pub const IA32_KERNEL_GS_BASE: i32 = 0xC0000101u32 as i32;
 pub const MSR_AMD64_LS_CFG: i32 = 0xC0011020u32 as i32;
 pub const MSR_AMD64_DE_CFG: i32 = 0xC0011029u32 as i32;
 pub const MSR_EFER: i32 = 0xC0000080u32 as i32;
 pub const EFER_NXE: u64 = 1 << 11;
+
+pub const EFER_SCE: i32 = 1 << 0;
+pub const EFER_LME: i32 = 1 << 8;
+pub const EFER_LMA: i32 = 1 << 10;
+pub const EFER_NXE: i32 = 1 << 11;
+/// Long mode (lme/lma) and syscall (sce) are not implemented, so nxe is the only bit a guest may
+/// set. Writing any other bit raises #gp, which is also what real hardware does for the reserved
+/// ones.
+pub const EFER_WRITABLE_MASK: i32 = EFER_NXE;
 
 pub const IA32_APIC_BASE_BSP: i32 = 1 << 8;
 pub const IA32_APIC_BASE_EXTD: i32 = 1 << 10;
@@ -264,6 +275,8 @@ pub const TLB_NO_USER: i32 = 1 << 2;
 pub const TLB_IN_MAPPED_RANGE: i32 = 1 << 3;
 pub const TLB_GLOBAL: i32 = 1 << 4;
 pub const TLB_HAS_CODE: i32 = 1 << 5;
+/// Set when the page may not be used for instruction fetch (NX/XD bit in a PAE paging structure
+/// entry, only meaningful while IA32_EFER.NXE is set)
 pub const TLB_NO_EXEC: i32 = 1 << 6;
 pub const IVT_SIZE: u32 = 0x400;
 pub const CPU_EXCEPTION_DE: i32 = 0;
@@ -1928,11 +1941,11 @@ pub unsafe fn readable_or_pagefault(addr: i32, size: i32) -> OrPageFault<()> {
     dbg_assert!(size > 0);
 
     let user = *cpl == 3;
-    translate_address(addr, false, user, false, true, false)?;
+    translate_address(addr, false, user, false, false, true)?;
 
     let end = addr + size - 1 & !0xFFF;
     if addr & !0xFFF != end & !0xFFF {
-        translate_address(end, false, user, false, true, false)?;
+        translate_address(end, false, user, false, false, true)?;
     }
 
     return Ok(());
@@ -1947,11 +1960,11 @@ pub unsafe fn writable_or_pagefault_cpl(other_cpl: u8, addr: i32, size: i32) -> 
     dbg_assert!(size > 0);
 
     let user = other_cpl == 3;
-    translate_address(addr, true, user, false, true, false)?;
+    translate_address(addr, true, user, false, false, true)?;
 
     let end = addr + size - 1 & !0xFFF;
     if addr & !0xFFF != end & !0xFFF {
-        translate_address(end, true, user, false, true, false)?;
+        translate_address(end, true, user, false, false, true)?;
     }
 
     return Ok(());
@@ -1961,26 +1974,28 @@ pub fn translate_address_read_no_side_effects(address: i32) -> OrPageFault<u32> 
     unsafe { translate_address(address, false, *cpl == 3, false, false, false) }
 }
 pub fn translate_address_read(address: i32) -> OrPageFault<u32> {
-    unsafe { translate_address(address, false, *cpl == 3, false, true, false) }
+    unsafe { translate_address(address, false, *cpl == 3, false, false, true) }
 }
 pub unsafe fn translate_address_read_jit(address: i32) -> OrPageFault<u32> {
-    translate_address(address, false, *cpl == 3, true, true, false)
-}
-pub unsafe fn translate_address_fetch(address: i32) -> OrPageFault<u32> {
     translate_address(address, false, *cpl == 3, false, true, true)
 }
-pub unsafe fn translate_address_fetch_jit(address: i32) -> OrPageFault<u32> {
+
+/// Translate for instruction fetch. Unlike the read variants this also rejects pages marked nx
+pub unsafe fn translate_address_exec(address: i32) -> OrPageFault<u32> {
+    translate_address(address, false, *cpl == 3, true, false, true)
+}
+pub unsafe fn translate_address_exec_jit(address: i32) -> OrPageFault<u32> {
     translate_address(address, false, *cpl == 3, true, true, true)
 }
 
 pub unsafe fn translate_address_write(address: i32) -> OrPageFault<u32> {
-    translate_address(address, true, *cpl == 3, false, true, false)
+    translate_address(address, true, *cpl == 3, false, false, true)
 }
 pub unsafe fn translate_address_write_jit(address: i32, wasm_table_index: u16) -> OrPageFault<u32> {
     let mut entry = tlb_data[(address as u32 >> 12) as usize];
     let user = *cpl == 3;
     if entry & (TLB_VALID | if user { TLB_NO_USER } else { 0 } | TLB_READONLY) != TLB_VALID {
-        entry = do_page_walk(address, true, user, true, true, false)?.get();
+        entry = do_page_walk(address, true, user, false, true, true)?.get();
     }
     let has_code = entry & TLB_HAS_CODE != 0;
     let phys_addr = (entry & !0xFFF ^ address) as u32 - memory::mem8 as u32;
@@ -2004,10 +2019,10 @@ pub unsafe fn translate_address_write_jit(address: i32, wasm_table_index: u16) -
 }
 
 pub unsafe fn translate_address_system_read(address: i32) -> OrPageFault<u32> {
-    translate_address(address, false, false, false, true, false)
+    translate_address(address, false, false, false, false, true)
 }
 pub unsafe fn translate_address_system_write(address: i32) -> OrPageFault<u32> {
-    translate_address(address, true, false, false, true, false)
+    translate_address(address, true, false, false, false, true)
 }
 
 #[inline(always)]
@@ -2015,6 +2030,7 @@ pub unsafe fn translate_address(
     address: i32,
     for_writing: bool,
     user: bool,
+    for_exec: bool,
     jit: bool,
     side_effects: bool,
     is_instruction_fetch: bool,
@@ -2024,18 +2040,10 @@ pub unsafe fn translate_address(
         & (TLB_VALID
             | if user { TLB_NO_USER } else { 0 }
             | if for_writing { TLB_READONLY } else { 0 }
-            | if is_instruction_fetch { TLB_NO_EXEC } else { 0 })
+            | if for_exec { TLB_NO_EXEC } else { 0 })
         != TLB_VALID
     {
-        entry = do_page_walk(
-            address,
-            for_writing,
-            user,
-            jit,
-            side_effects,
-            is_instruction_fetch,
-        )?
-        .get();
+        entry = do_page_walk(address, for_writing, user, for_exec, jit, side_effects)?.get();
     }
     Ok((entry & !0xFFF ^ address) as u32 - memory::mem8 as u32)
 }
@@ -2044,7 +2052,7 @@ pub unsafe fn translate_address_write_and_can_skip_dirty(address: i32) -> OrPage
     let mut entry = tlb_data[(address as u32 >> 12) as usize];
     let user = *cpl == 3;
     if entry & (TLB_VALID | if user { TLB_NO_USER } else { 0 } | TLB_READONLY) != TLB_VALID {
-        entry = do_page_walk(address, true, user, false, true, false)?.get();
+        entry = do_page_walk(address, true, user, false, false, true)?.get();
     }
     Ok((
         (entry & !0xFFF ^ address) as u32 - memory::mem8 as u32,
@@ -2068,12 +2076,14 @@ pub unsafe fn do_page_walk(
     addr: i32,
     for_writing: bool,
     user: bool,
+    for_exec: bool,
     jit: bool,
     side_effects: bool,
     is_instruction_fetch: bool,
 ) -> OrPageFault<std::num::NonZeroI32> {
     let global;
     let mut allow_user = true;
+    let mut allow_exec = true;
     let page = (addr as u32 >> 12) as i32;
     let high;
 
@@ -2081,6 +2091,14 @@ pub unsafe fn do_page_walk(
     let cr4 = *cr.offset(4);
     let nxe = *efer & EFER_NXE != 0;
     let mut no_exec = false;
+
+    // The nx bit only exists in the 64-bit entries used by pae paging, and is only interpreted
+    // while efer.nxe is set. While it isn't, the same bit is reserved and must be zero.
+    let pae = cr4 & CR4_PAE != 0;
+    let nxe = pae && 0 != *efer & EFER_NXE;
+    // The i/d bit of the page fault error code is only meaningful when nx (or smep) can cause a
+    // fault on instruction fetch
+    let fetch = for_exec && nxe;
 
     if cr0 & CR0_PG == 0 {
         // paging disabled
@@ -2090,22 +2108,11 @@ pub unsafe fn do_page_walk(
     else {
         profiler::stat_increment(stat::TLB_MISS);
 
-        let pae = cr4 & CR4_PAE != 0;
-        let pae_reserved_mask = 0x7FFF_FFFF_0000_0000 | if nxe { 0 } else { PAGE_TABLE_NX_MASK };
-
         let (page_dir_addr, page_dir_entry) = if pae {
             let pdpt_entry = *reg_pdpte.offset(((addr as u32) >> 30) as isize);
             if pdpt_entry as i32 & PAGE_TABLE_PRESENT_MASK == 0 {
                 if side_effects {
-                    trigger_pagefault(
-                        addr,
-                        false,
-                        for_writing,
-                        user,
-                        jit,
-                        is_instruction_fetch,
-                        false,
-                    );
+                    trigger_pagefault(addr, false, for_writing, user, fetch, false, jit);
                 }
                 return Err(());
             }
@@ -2113,25 +2120,20 @@ pub unsafe fn do_page_walk(
             let page_dir_addr =
                 (pdpt_entry as u32 & 0xFFFFF000) + ((((addr as u32) >> 21) & 0x1FF) << 3);
             let page_dir_entry = memory::read64s(page_dir_addr);
-            if page_dir_entry as i32 & PAGE_TABLE_PRESENT_MASK != 0 {
-                // bits 13 to 20 are reserved in a 2mb page directory entry
-                let reserved_mask = pae_reserved_mask
-                    | if page_dir_entry as i32 & PAGE_TABLE_PSE_MASK != 0 { 0x1FE000 } else { 0 };
-                if page_dir_entry as u64 & reserved_mask != 0 {
+            dbg_assert!(
+                page_dir_entry as u64 & 0x7FFF_FFFF_0000_0000 == 0,
+                "Unsupported: Page directory entry larger than 32 bits"
+            );
+
+            if 0 != page_dir_entry as u64 & PAGE_TABLE_NX_MASK {
+                if !nxe {
+                    // bit 63 is reserved while nxe is clear
                     if side_effects {
-                        trigger_pagefault(
-                            addr,
-                            true,
-                            for_writing,
-                            user,
-                            jit,
-                            is_instruction_fetch,
-                            true,
-                        );
+                        trigger_pagefault(addr, true, for_writing, user, fetch, true, jit);
                     }
                     return Err(());
                 }
-                no_exec = page_dir_entry as u64 & PAGE_TABLE_NX_MASK != 0;
+                allow_exec = false;
             }
 
             (page_dir_addr, page_dir_entry as i32)
@@ -2144,15 +2146,7 @@ pub unsafe fn do_page_walk(
 
         if page_dir_entry & PAGE_TABLE_PRESENT_MASK == 0 {
             if side_effects {
-                trigger_pagefault(
-                    addr,
-                    false,
-                    for_writing,
-                    user,
-                    jit,
-                    is_instruction_fetch,
-                    false,
-                );
+                trigger_pagefault(addr, false, for_writing, user, fetch, false, jit);
             }
             return Err(());
         }
@@ -2166,18 +2160,10 @@ pub unsafe fn do_page_walk(
 
             if for_writing && !allow_write && !kernel_write_override
                 || user && !allow_user
-                || is_instruction_fetch && no_exec
+                || for_exec && !allow_exec && nxe
             {
                 if side_effects {
-                    trigger_pagefault(
-                        addr,
-                        true,
-                        for_writing,
-                        user,
-                        jit,
-                        is_instruction_fetch,
-                        false,
-                    );
+                    trigger_pagefault(addr, true, for_writing, user, fetch, false, jit);
                 }
                 return Err(());
             }
@@ -2205,22 +2191,20 @@ pub unsafe fn do_page_walk(
                 let page_table_addr =
                     (page_dir_entry as u32 & 0xFFFFF000) + (((addr as u32 >> 12) & 0x1FF) << 3);
                 let page_table_entry = memory::read64s(page_table_addr);
-                if page_table_entry as i32 & PAGE_TABLE_PRESENT_MASK != 0 {
-                    if page_table_entry as u64 & pae_reserved_mask != 0 {
+                dbg_assert!(
+                    page_table_entry as u64 & 0x7FFF_FFFF_0000_0000 == 0,
+                    "Unsupported: Page table entry larger than 32 bits"
+                );
+
+                if 0 != page_table_entry as u64 & PAGE_TABLE_NX_MASK {
+                    if !nxe {
+                        // bit 63 is reserved while nxe is clear
                         if side_effects {
-                            trigger_pagefault(
-                                addr,
-                                true,
-                                for_writing,
-                                user,
-                                jit,
-                                is_instruction_fetch,
-                                true,
-                            );
+                            trigger_pagefault(addr, true, for_writing, user, fetch, true, jit);
                         }
                         return Err(());
                     }
-                    no_exec |= page_table_entry as u64 & PAGE_TABLE_NX_MASK != 0;
+                    allow_exec = false;
                 }
 
                 (page_table_addr, page_table_entry as i32)
@@ -2239,18 +2223,10 @@ pub unsafe fn do_page_walk(
             if !present
                 || for_writing && !allow_write && !kernel_write_override
                 || user && !allow_user
-                || is_instruction_fetch && no_exec
+                || for_exec && !allow_exec && nxe
             {
                 if side_effects {
-                    trigger_pagefault(
-                        addr,
-                        present,
-                        for_writing,
-                        user,
-                        jit,
-                        is_instruction_fetch,
-                        false,
-                    );
+                    trigger_pagefault(addr, present, for_writing, user, fetch, false, jit);
                 }
                 return Err(());
             }
@@ -2317,7 +2293,7 @@ pub unsafe fn do_page_walk(
         | if is_in_mapped_range { TLB_IN_MAPPED_RANGE } else { 0 }
         | if global && 0 != cr4 & CR4_PGE { TLB_GLOBAL } else { 0 }
         | if has_code { TLB_HAS_CODE } else { 0 }
-        | if no_exec { TLB_NO_EXEC } else { 0 };
+        | if allow_exec { 0 } else { TLB_NO_EXEC };
 
     let tlb_entry = (high + memory::mem8 as u32) as i32 ^ page << 12 | info_bits as i32;
 
@@ -2469,19 +2445,20 @@ pub unsafe fn trigger_pagefault(
     present: bool,
     write: bool,
     user: bool,
+    fetch: bool,
+    reserved: bool,
     jit: bool,
-    is_instruction_fetch: bool,
-    rsvd: bool,
 ) {
     if config::LOG_PAGE_FAULTS {
         dbg_log!(
-            "page fault{} w={}, x={}, u={} p={} r={} eip={:x} cr2={:x}",
+            "page fault{} w={} u={} p={} i={} rsvd={} eip={:x} cr2={:x}",
             if jit { "jit" } else { "" },
             write as i32,
             is_instruction_fetch as i32,
             user as i32,
             present as i32,
-            rsvd as i32,
+            fetch as i32,
+            reserved as i32,
             *previous_ip,
             addr
         );
@@ -2493,10 +2470,8 @@ pub unsafe fn trigger_pagefault(
     let page = ((addr as u32) >> 12) as i32;
     clear_tlb_code(page);
     tlb_data[page as usize] = 0;
-    let instruction_fetch = is_instruction_fetch
-        && (*cr.offset(4) & CR4_SMEP != 0 || *cr.offset(4) & CR4_PAE != 0 && *efer & EFER_NXE != 0);
-    let error_code = (instruction_fetch as i32) << 4
-        | (rsvd as i32) << 3
+    let error_code = (fetch as i32) << 4
+        | (reserved as i32) << 3
         | (user as i32) << 2
         | (write as i32) << 1
         | present as i32;
@@ -2590,7 +2565,7 @@ pub const DISABLE_EIP_TRANSLATION_OPTIMISATION: bool = false;
 pub unsafe fn read_imm8() -> OrPageFault<i32> {
     let eip = *instruction_pointer;
     if DISABLE_EIP_TRANSLATION_OPTIMISATION || 0 != eip & !0xFFF ^ *last_virt_eip {
-        *eip_phys = (translate_address_fetch(eip)? ^ eip as u32) as i32;
+        *eip_phys = (translate_address_exec(eip)? ^ eip as u32) as i32;
         *last_virt_eip = eip & !0xFFF
     }
     dbg_assert!(!memory::in_mapped_range((*eip_phys ^ eip) as u32));
@@ -3287,7 +3262,7 @@ pub unsafe fn cycle_internal() {
 pub unsafe fn get_phys_eip() -> OrPageFault<u32> {
     let eip = *instruction_pointer;
     if 0 != eip & !0xFFF ^ *last_virt_eip {
-        *eip_phys = (translate_address_fetch(eip)? ^ eip as u32) as i32;
+        *eip_phys = (translate_address_exec(eip)? ^ eip as u32) as i32;
         *last_virt_eip = eip & !0xFFF
     }
     let phys_addr = (*eip_phys ^ eip) as u32;
@@ -3788,7 +3763,7 @@ pub unsafe fn safe_read128s_slow_jit(addr: i32, eip: i32) -> i32 {
 
 #[no_mangle]
 pub unsafe fn get_phys_eip_slow_jit(addr: i32) -> i32 {
-    match translate_address_fetch_jit(addr) {
+    match translate_address_exec_jit(addr) {
         Err(()) => 1,
         Ok(addr_low) => {
             dbg_assert!(!memory::in_mapped_range(addr_low as u32)); // same assumption as in read_imm8
@@ -4709,7 +4684,7 @@ pub fn io_port_write32(port: i32, value: i32) { unsafe { js::io_port_write32(por
 #[no_mangle]
 #[cfg(debug_assertions)]
 pub unsafe fn check_page_switch(block_addr: u32, next_block_addr: u32) {
-    let x = translate_address_fetch_jit(*instruction_pointer);
+    let x = translate_address_exec_jit(*instruction_pointer);
     if x != Ok(next_block_addr) {
         dbg_log!(
             "page switch from={:x} to={:x} prev_eip={:x} eip={:x} phys_eip={:x}",
@@ -4747,6 +4722,8 @@ pub unsafe fn reset_cpu() {
     for i in 0..4 {
         *reg_pdpte.offset(i) = 0
     }
+
+    *efer = 0;
 
     *fpu_stack_empty = 0xFF;
     *fpu_stack_ptr = 0;
