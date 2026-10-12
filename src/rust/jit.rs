@@ -1089,29 +1089,7 @@ pub fn codegen_finalize_finished(
         },
     };
 
-    for i in 0..unsafe { cpu::valid_tlb_entries_count } {
-        let page = unsafe { cpu::valid_tlb_entries[i as usize] };
-        // tlb_code covers only the low slots. In 64-bit mode the jit compiles nothing, so a
-        // page in the high half never has code of its own, and its slot index - which is a
-        // fold of the page number rather than the page itself - does not index tlb_code.
-        if page as usize >= cpu::TLB_LOW_SLOTS {
-            continue;
-        }
-        let entry = unsafe { cpu::tlb_data[page as usize] };
-        if 0 != entry {
-            let tlb_physical_page = Page::of_u32(
-                (entry as u32 >> 12 ^ page as u32) - (unsafe { memory::mem8 } as u32 >> 12),
-            );
-            if let Some(info) = pages.get(&tlb_physical_page) {
-                set_tlb_code(
-                    Page::of_u32(page as u32),
-                    wasm_table_index,
-                    &info.entry_points,
-                    state_flags,
-                );
-            }
-        }
-    }
+    let compiled_pages: HashSet<Page> = pages.keys().copied().collect();
 
     #[cfg(debug_assertions)]
     if CHECK_JIT_STATE_INVARIANTS {
@@ -1135,6 +1113,12 @@ pub fn codegen_finalize_finished(
 
     for i in 0..unsafe { cpu::valid_tlb_entries_count } {
         let page = unsafe { cpu::valid_tlb_entries[i as usize] };
+        // tlb_code covers only the low slots. In 64-bit mode the jit compiles nothing, so a page
+        // in the high half never has code of its own, and its slot index - which is a fold of the
+        // page number rather than the page itself - does not index tlb_code.
+        if page as usize >= cpu::TLB_LOW_SLOTS {
+            continue;
+        }
         let entry = unsafe { cpu::tlb_data[page as usize] };
         if 0 != entry {
             let tlb_physical_page = Page::of_u32(

@@ -121,7 +121,6 @@ const ATA_CMD_READ_VERIFY_SECTORS = 0x40;             // see [ATA8-ACS] 7.32
 const ATA_CMD_SECURITY_FREEZE_LOCK = 0xF5;            // see [ATA8-ACS] 7.40
 const ATA_CMD_SET_FEATURES = 0xEF;                    // see [ATA8-ACS] 7.45
 const ATA_CMD_SET_MAX = 0xF9;                         // see [ATA-6] 8.47
-const ATA_CMD_READ_LOG_EXT = 0x2F;                    // see [ATA8-ACS] 7.22
 const ATA_CMD_SET_MULTIPLE_MODE = 0xC6;               // see [ATA8-ACS] 7.46
 const ATA_CMD_STANDBY_IMMEDIATE = 0xE0;               // see [ATA8-ACS] 7.50
 const ATA_CMD_WRITE_DMA = 0xCA;                       // see [ATA8-ACS] 7.58
@@ -160,7 +159,6 @@ const ATA_CMD_NAME =
     [ATA_CMD_SECURITY_FREEZE_LOCK]:         "SECURITY FREEZE LOCK",
     [ATA_CMD_SET_FEATURES]:                 "SET FEATURES",
     [ATA_CMD_SET_MAX]:                      "SET MAX",
-    [ATA_CMD_READ_LOG_EXT]:                 "READ LOG EXT",
     [ATA_CMD_SET_MULTIPLE_MODE]:            "SET MULTIPLE MODE",
     [ATA_CMD_STANDBY_IMMEDIATE]:            "STANDBY IMMEDIATE",
     [ATA_CMD_WRITE_DMA]:                    "WRITE DMA",
@@ -1329,10 +1327,6 @@ IDEInterface.prototype.ata_command = function(cmd)
             this.sectors_per_drq = this.sector_count_reg & 0xFF;
             this.status_reg = ATA_SR_DRDY|ATA_SR_DSC;
             this.push_irq();
-            break;
-
-        case ATA_CMD_READ_LOG_EXT:
-            this.ata_abort_command();
             break;
 
         case ATA_CMD_READ_DMA:
