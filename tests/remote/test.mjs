@@ -25,7 +25,7 @@ globalThis.ImageData ??= class ImageData {
 const root = url.fileURLToPath(new URL("../..", import.meta.url));
 const { V86 } = await import(root + "src/main.js");
 const { RemoteHost } = await import(root + "src/remote/host.js");
-const { Session } = await import(root + "src/remote/link.js");
+const { accept_websocket } = await import(root + "src/remote/link.js");
 const { attach_websocket_server } = await import(root + "src/remote/node_ws_server.js");
 const { BlockBuffer, FileBackend } = await import(root + "src/remote/block.js");
 const { RemoteV86 } = await import(root + "src/remote/client.js");
@@ -48,7 +48,7 @@ function base_options()
 async function serve(host)
 {
     const server = http.createServer();
-    attach_websocket_server(server, t => host.attach(new Session(t)));
+    attach_websocket_server(server, t => host.attach(accept_websocket(t)));
     await new Promise(r => server.listen(0, "127.0.0.1", r));
     return { server, url: "ws://127.0.0.1:" + server.address().port + "/ws" };
 }

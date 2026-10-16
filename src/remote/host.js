@@ -10,31 +10,8 @@ import { RemoteScreenAdapter } from "./screen_host.js";
 import { AudioPump } from "./audio.js";
 import { BlockBuffer, RemoteBackend, serve_blocks } from "./block.js";
 
-// emulator -> viewer. Sound blaster data is not here: AudioPump owns it.
-export const TO_VIEWER = [
-    "emulator-ready", "emulator-loaded", "emulator-started", "emulator-stopped",
-    "screen-set-size",
-    "serial0-output-byte", "serial1-output-byte", "serial2-output-byte", "serial3-output-byte",
-    "virtio-console0-output-bytes",
-    "mouse-enable", "vmware-absolute-mouse", "vmware-clipboard-guest",
-    "dac-enable", "dac-disable", "dac-tell-sampling-rate",
-    "mixer-connect", "mixer-disconnect", "mixer-volume",
-    "mixer-gain-left", "mixer-gain-right",
-    "mixer-treble-left", "mixer-treble-right", "mixer-bass-left", "mixer-bass-right",
-    "pcspeaker-enable", "pcspeaker-disable", "pcspeaker-update",
-    "speaker-confirm-initialized",
-    "ide-read-start", "ide-read-end", "ide-write-end",
-];
-
-// viewer -> emulator. "dac-request-data" is deliberately absent: the pull
-// happens here, paced by AudioPump.
-export const TO_MACHINE = [
-    "keyboard-code", "mouse-click", "mouse-delta", "mouse-wheel", "mouse-absolute",
-    "mouse-pointer-lock",
-    "serial0-input", "serial1-input", "serial2-input", "serial3-input",
-    "virtio-console0-input-bytes", "virtio-console0-resize",
-    "vmware-clipboard-host", "speaker-has-initialized",
-];
+import { TO_VIEWER, TO_MACHINE } from "./bus_names.js";
+export { TO_VIEWER, TO_MACHINE };
 
 // state a viewer joining later needs replayed
 const STICKY = new Set([
@@ -50,8 +27,9 @@ export class RemoteHost
     /**
      * @param {Function} V86              the V86 constructor
      * @param {Object} options            V86 options; disks may be BlockBuffers or any buffer object
-     * @param {{ client_disks: (Array<string>|undefined), fps: (number|undefined) }=} host_options
+     * @param {{ client_disks: (Array<string>|undefined), fps: (number|undefined), video: (Object|boolean|undefined) }=} host_options
      *   client_disks: slots whose image the first viewer provides; boot waits for it
+     *   video: false to never send lossy video, or encoder options (see video_host.js)
      */
     constructor(V86, options, host_options = {})
     {
@@ -67,7 +45,7 @@ export class RemoteHost
         this.sessions = new Set();
         this.sticky = new Map();
         this.emulator = null;
-        this.screen = new RemoteScreenAdapter(options.screen);
+        this.screen = new RemoteScreenAdapter(Object.assign({}, options.screen, { video: host_options.video }));
         this.audio = null;
         this.booted = null;
 
@@ -176,7 +154,7 @@ export class RemoteHost
         this.boot().then(emulator =>
         {
             this.sessions.add(session);
-            this.screen.attach(session);
+            this.screen.attach(session, { video: !!hello.video });
 
             for(const name of TO_MACHINE)
             {
@@ -207,6 +185,8 @@ export class RemoteHost
         return {
             frames: s.frames,
             tiles: s.tiles,
+            video_frames: s.video_frames,
+            video_episodes: s.video_episodes,
             raw_bytes: s.raw_bytes,
             sent_bytes: s.sent_bytes,
             encode_ms: s.encode_ms,

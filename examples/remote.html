@@ -30,12 +30,38 @@ import { RemoteV86 } from "../src/remote/client.js";
 
 const status = document.getElementById("status");
 const params = new URLSearchParams(location.search);
-const ws_url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
 
-function start(disks)
+// The live link is WebTransport (HTTP/3) to the edge that served this page.
+// ?ws=ws://host:port/ws forces the websocket fallback instead.
+const link_url = params.get("ws") || (typeof WebTransport !== "undefined" ? location.origin + "/wt" : null);
+
+// how this page itself arrived: "h3" when served over HTTP/3
+const page_protocol = performance.getEntriesByType("navigation")[0]?.nextHopProtocol || "?";
+
+async function certificate_hash()
 {
+    // only a self-signed edge answers; a CA-issued certificate needs no pinning
+    try
+    {
+        const r = await fetch("/cert-hash", { cache: "no-store" });
+        return r.ok ? (await r.text()).trim() : undefined;
+    }
+    catch(e)
+    {
+        return undefined;
+    }
+}
+
+async function start(disks)
+{
+    if(!link_url)
+    {
+        status.textContent = "this browser has no WebTransport; open with ?ws=ws://host:port/ws for the fallback";
+        return;
+    }
     const emulator = window.emulator = new RemoteV86({
-        url: ws_url,
+        url: link_url,
+        certificate_hash: link_url.startsWith("https:") ? await certificate_hash() : undefined,
         screen_container: document.getElementById("screen_container"),
         disks,
     });
@@ -53,26 +79,23 @@ function start(disks)
     }, e => { status.textContent = String(e.message || e); });
 
     // frame rate as seen here, which is what matters
-    let frames = 0, bytes = 0;
+    let frames = 0, video = 0, bytes = 0;
     setInterval(async () =>
     {
         const view = emulator.view;
         if(!view || !emulator.session) return;
-        const f = view.stats.frames, b = emulator.session.bytes_received;
-        let line = `${view.width ? view.width + "×" + view.height : "text"}  ${(f - frames)} fps  ${((b - bytes) / 1024).toFixed(0)} kB/s`;
-        frames = f; bytes = b;
-        try
-        {
-            const s = await emulator.stats();
-            line += `  encode ${(s.frames ? s.encode_ms / s.frames : 0).toFixed(1)} ms/frame`;
-        }
-        catch(e) {}
-        status.textContent = line;
+        const f = view.stats.frames, v = view.stats.video_frames, b = emulator.session.bytes_received;
+        const link = link_url.startsWith("https:") ? "webtransport/h3" : "websocket";
+        status.textContent = `page ${page_protocol}, link ${link}  ` +
+            `${view.width ? view.width + "×" + view.height : "text"}  ${f - frames} fps (${v - video} video)  ` +
+            `${((b - bytes) / 1024).toFixed(0)} kB/s`;
+        frames = f; video = v; bytes = b;
     }, 1000);
 
     document.getElementById("cad").onclick = () => emulator.keyboard_send_scancodes([0x1D, 0x38, 0xE0, 0x53, 0xE0, 0xD3, 0xB8, 0x9D]);
     document.getElementById("enter").onclick = () => emulator.keyboard_send_scancodes([0x1C, 0x9C]);
     document.getElementById("fullscreen").onclick = () => document.getElementById("screen_container").requestFullscreen();
+    return emulator;
 }
 
 document.getElementById("disk").onchange = e =>
@@ -84,5 +107,7 @@ document.getElementById("disk").onchange = e =>
     start({ [slot]: file });
 };
 
-start({});
+// ?manual: let a script call start_remote(disks) itself (tests use this)
+window.start_remote = start;
+if(!params.has("manual")) start({});
 </script>

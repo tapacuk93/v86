@@ -17,6 +17,7 @@ const root = url.fileURLToPath(new URL("../..", import.meta.url));
 const { RemoteScreenAdapter } = await import(root + "src/remote/screen_host.js");
 const { ScreenView } = await import(root + "src/remote/screen_view.js");
 const { Session } = await import(root + "src/remote/link.js");
+const { WsMux } = await import(root + "src/remote/mux.js");
 const { DummyScreenAdapter } = await import(root + "src/browser/dummy_screen.js");
 
 const W = +process.argv[2] || 1024;
@@ -28,19 +29,26 @@ const FPS = +process.env.FPS || 60;
 // an in-memory link that still copies, as a socket would
 function pair()
 {
-    const a = { onmessage: null, onclose: null, buffered_amount: () => 0, close() {} };
-    const b = { onmessage: null, onclose: null, buffered_amount: () => 0, close() {} };
-    a.send = bytes => { const c = bytes.slice(); setImmediate(() => b.onmessage(c)); };
-    b.send = bytes => { const c = bytes.slice(); setImmediate(() => a.onmessage(c)); };
-    return [new Session(a), new Session(b)];
+    const a = { onmessage: null, onclose: null, close() {} };
+    const b = { onmessage: null, onclose: null, close() {} };
+    a.send = bytes => { const c = bytes.slice(); globalThis.setImmediate(() => b.onmessage(c)); };
+    b.send = bytes => { const c = bytes.slice(); globalThis.setImmediate(() => a.onmessage(c)); };
+    const viewer = new Session(new WsMux(a, true), true);
+    return [new Session(new WsMux(b, false), false), viewer];
 }
 
 const [machine_side, viewer_side] = pair();
-const host = new RemoteScreenAdapter();
+const VIDEO = !!+process.env.VIDEO;
+const host = new RemoteScreenAdapter({ video: VIDEO ? {} : false });
 host.set_mode(true);
 host.set_size_graphical(W, H, W, H);
-host.attach(machine_side);
+host.attach(machine_side, { video: VIDEO });
 const view = new ScreenView(new DummyScreenAdapter(), viewer_side);
+// node cannot decode h264: count the chunks and ack them as a decoder would
+let video_frames = 0, video_bytes = 0;
+view.video_start = async () => {};
+view.video_chunk = ([key, data]) => { video_frames++; video_bytes += data.length; viewer_side.send("v:ack", null); };
+view.video_end = async () => {};
 
 const data = new Uint8ClampedArray(W * H * 4);
 const px = new Uint32Array(data.buffer);
@@ -106,6 +114,11 @@ const timer = setInterval(() =>
 setTimeout(() =>
 {
     clearInterval(timer);
+    if(process.env.DEBUG_VIDEO)
+    {
+        const v = [...host.viewers][0];
+        console.log("video state", v.video_state, "in flight", v.video_in_flight, "encoder", v.video && { in: v.video.frames_in, out: v.video.chunks_out });
+    }
     const secs = (performance.now() - start) / 1000;
     const s = host.stats;
     console.log(`${SCENE} ${W}x${H}: produced ${(ticks / secs).toFixed(1)}/s, ` +
@@ -113,6 +126,7 @@ setTimeout(() =>
         `${(s.sent_bytes / secs / 1024 / 1024).toFixed(2)} MB/s on the wire ` +
         `(${(s.raw_bytes / Math.max(1, s.sent_bytes)).toFixed(1)}x), ` +
         `encode ${(s.encode_ms / Math.max(1, s.frames)).toFixed(1)} ms/frame, ` +
-        `decode ${(view.stats.decode_ms / Math.max(1, view.stats.frames)).toFixed(1)} ms/frame`);
+        `decode ${(view.stats.decode_ms / Math.max(1, view.stats.frames)).toFixed(1)} ms/frame` +
+        (VIDEO ? `, video ${(video_frames / secs).toFixed(1)} fps ${(video_bytes / secs / 1024).toFixed(0)} kB/s in ${s.video_episodes} episode(s)` : ""));
     process.exit(0);
 }, SECONDS * 1000);

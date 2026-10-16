@@ -32,3 +32,6 @@ target
 
 # screenshots written by local debugging harnesses
 screen-*.png
+/build/h3-edge
+/build/*.sock
+/tools/h3-edge/h3-edge

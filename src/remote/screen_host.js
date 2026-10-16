@@ -16,21 +16,28 @@
 
 import { get_charmap } from "../lib.js";
 import { compress } from "./compress.js";
+import { H264Encoder, have_encoder } from "./video_host.js";
 
-export const TILE_W = 64;
-export const TILE_H = 16;
+export { TILE_W, TILE_H } from "./screen_ops.js";
+import { TILE_W, TILE_H } from "./screen_ops.js";
 const MAX_IN_FLIGHT = 2;
 
-// screen ops, see screen_view.js
-export const OP_SET_MODE = 1;
-export const OP_CLEAR_TEXT_STATE = 2;
-export const OP_SET_SIZE_TEXT = 3;
-export const OP_SET_SIZE_GRAPHICAL = 4;
-export const OP_SET_FONT_PAGE = 5;
-export const OP_CLEAR_SCREEN = 6;
-export const OP_CURSOR = 7;
-export const OP_CURSOR_SCANLINE = 8;
-export const OP_FONT = 9;
+// video: entered when at least VIDEO_ENTER_FRACTION of the tiles changed in
+// VIDEO_ENTER_FRAMES of the last VIDEO_WINDOW frames; left after the screen
+// has been still for VIDEO_EXIT_QUIET_MS, or nearly still for a while
+const VIDEO_WINDOW = 8;
+const VIDEO_ENTER_FRACTION = 0.25;
+const VIDEO_ENTER_FRAMES = 4;
+const VIDEO_EXIT_FRACTION = 0.03;
+const VIDEO_EXIT_CALM_FRAMES = 20;
+const VIDEO_EXIT_QUIET_MS = 400;
+const VIDEO_FPS = 30;
+const VIDEO_MAX_IN_FLIGHT = 3;
+
+import {
+    OP_SET_MODE, OP_CLEAR_TEXT_STATE, OP_SET_SIZE_TEXT, OP_SET_SIZE_GRAPHICAL,
+    OP_SET_FONT_PAGE, OP_CLEAR_SCREEN, OP_CURSOR, OP_CURSOR_SCANLINE, OP_FONT,
+} from "./screen_ops.js";
 
 const CELL = 4; // chr, flags, bg, fg
 
@@ -72,7 +79,14 @@ export function RemoteScreenAdapter(options)
 
     this.paused = false;
 
-    this.stats = { frames: 0, tiles: 0, raw_bytes: 0, sent_bytes: 0, encode_ms: 0 };
+    this.stats = { frames: 0, tiles: 0, raw_bytes: 0, sent_bytes: 0, encode_ms: 0, video_episodes: 0, video_frames: 0 };
+
+    // lossy video for full-motion content, when ffmpeg is available
+    const video = options && options.video;
+    const encoder = video && video.encoder || "libx264";
+    this.video = video !== false && have_encoder(encoder)
+        ? Object.assign({ codec: "avc1.42E033" }, video, { encoder })
+        : null;
 
     this.set_size_text(80, 25);
 }
@@ -172,7 +186,11 @@ RemoteScreenAdapter.prototype.set_size_graphical = function(width, height, buffe
 };
 
 RemoteScreenAdapter.prototype.set_scale = function() {};
-RemoteScreenAdapter.prototype.destroy = function() { this.ticker && clearInterval(this.ticker); };
+RemoteScreenAdapter.prototype.destroy = function()
+{
+    this.ticker && clearInterval(this.ticker);
+    for(const v of this.viewers) v.detach();
+};
 RemoteScreenAdapter.prototype.pause = function() { this.paused = true; };
 RemoteScreenAdapter.prototype.continue = function() { this.paused = false; };
 
@@ -254,12 +272,23 @@ RemoteScreenAdapter.prototype.tick = function()
     this.flush();
 };
 
-RemoteScreenAdapter.prototype.attach = function(session)
+/**
+ * @param {Session} session
+ * @param {{ video: (boolean|undefined) }=} options  what the viewer can decode
+ */
+RemoteScreenAdapter.prototype.attach = function(session, options)
 {
-    const viewer = new Viewer(this, session);
+    const viewer = new Viewer(this, session, options);
     this.viewers.add(viewer);
     session.on("s:ack", id => viewer.ack(id));
-    session.onclose(() => this.viewers.delete(viewer));
+    session.on("v:ack", () => viewer.video_ack());
+    session.on("v:fail", reason =>
+    {
+        // the viewer cannot decode: lossless only from now on
+        viewer.video_ok = false;
+        if(viewer.video_state === "on") viewer.stop_video(true);
+    });
+    session.onclose(() => { viewer.detach(); this.viewers.delete(viewer); });
     return viewer;
 };
 
@@ -327,7 +356,7 @@ RemoteScreenAdapter.prototype.flush = function()
 /** Per viewer: what it has been sent, and its flow control. */
 class Viewer
 {
-    constructor(host, session)
+    constructor(host, session, options = {})
     {
         this.host = host;
         this.session = session;
@@ -336,6 +365,17 @@ class Viewer
         this.in_flight = 0;
         this.next_frame_id = 1;
         this.chain = Promise.resolve();
+
+        // video: only for viewers that can decode it, and only with an encoder here
+        this.video_ok = !!options.video && !!host.video;
+        this.video = null;              // H264Encoder while in video mode
+        this.video_state = "off";       // off | on | ending
+        this.video_in_flight = 0;
+        this.video_last_encode = 0;
+        this.video_last_motion = 0;
+        this.video_calm_frames = 0;
+        this.motion = [];               // changed fraction of recent frames
+
         this.resize();
     }
 
@@ -343,6 +383,7 @@ class Viewer
     {
         this.sent = new Uint32Array(this.host.width * this.host.height);
         this.mark_all();
+        if(this.video_state !== "off") this.stop_video(false);
     }
 
     mark_all()
@@ -362,6 +403,11 @@ class Viewer
         if(this.in_flight > 0) this.in_flight--;
     }
 
+    video_ack()
+    {
+        if(this.video_in_flight > 0) this.video_in_flight--;
+    }
+
     send_font()
     {
         const host = this.host;
@@ -372,15 +418,10 @@ class Viewer
         }
     }
 
-    send_frame()
+    /** Tiles that differ from what this viewer was sent, within the dirty rows. */
+    changed_tiles()
     {
         const host = this.host;
-        if(this.dirty_min >= this.dirty_max || this.in_flight >= MAX_IN_FLIGHT || !host.width)
-        {
-            return;
-        }
-
-        const t0 = performance.now();
         const W = host.width, H = host.height;
         const shadow = host.shadow, sent = this.sent;
 
@@ -409,8 +450,62 @@ class Viewer
                 if(differs) changed.push(ty * tiles_x + tx);
             }
         }
+        return changed;
+    }
 
-        if(!changed.length) return;
+    send_frame()
+    {
+        const host = this.host;
+        if(!host.width || this.video_state === "ending") return;
+        const now = performance.now();
+
+        if(this.video_state === "on")
+        {
+            this.video_tick(now);
+            return;
+        }
+
+        if(this.dirty_min >= this.dirty_max || this.in_flight >= MAX_IN_FLIGHT) return;
+
+        const changed = this.changed_tiles();
+        const total = Math.ceil(host.width / TILE_W) * Math.ceil(host.height / TILE_H);
+        this.motion.push(changed.length / total);
+        if(this.motion.length > VIDEO_WINDOW) this.motion.shift();
+
+        if(this.video_ok && this.motion.filter(f => f >= VIDEO_ENTER_FRACTION).length >= VIDEO_ENTER_FRAMES)
+        {
+            this.start_video();
+            this.video_tick(now);
+            return;
+        }
+
+        if(changed.length) this.send_tiles(changed);
+    }
+
+    /** Record tiles as seen without sending them (video mode measures motion against this). */
+    copy_tiles(changed)
+    {
+        const host = this.host;
+        const W = host.width, H = host.height;
+        const tiles_x = Math.ceil(W / TILE_W);
+        for(const t of changed)
+        {
+            const x0 = (t % tiles_x) * TILE_W, x1 = Math.min(x0 + TILE_W, W);
+            const y0 = (t / tiles_x | 0) * TILE_H, y1 = Math.min(y0 + TILE_H, H);
+            for(let y = y0; y < y1; y++)
+            {
+                this.sent.set(host.shadow.subarray(y * W + x0, y * W + x1), y * W + x0);
+            }
+        }
+    }
+
+    send_tiles(changed)
+    {
+        const host = this.host;
+        const W = host.width, H = host.height;
+        const shadow = host.shadow, sent = this.sent;
+        const tiles_x = Math.ceil(W / TILE_W);
+        const t0 = performance.now();
 
         // pack changed tiles as rgb, row by row within each tile
         let size = 0;
@@ -462,5 +557,105 @@ class Viewer
             host.stats.sent_bytes += compressed.length;
             this.session.send("s:frame", [id, W, H, TILE_W, TILE_H, new Uint32Array(changed), compressed]);
         });
+    }
+
+    // --- video ---
+
+    start_video()
+    {
+        const host = this.host;
+        const W = host.width, H = host.height;
+        const generation = host.generation;
+        this.video_state = "on";
+        this.video_in_flight = 0;
+        this.video_calm_frames = 0;
+        this.video_last_motion = performance.now();
+        this.motion = [];
+        host.stats.video_episodes++;
+        // after any lossless frames still compressing
+        this.chain = this.chain.then(() =>
+        {
+            if(generation === host.generation) this.session.send("v:start", [W, H, host.video.codec]);
+        });
+        this.video = new H264Encoder(W, H, (au, key) =>
+        {
+            this.chain = this.chain.then(() =>
+            {
+                if(generation !== host.generation) return;
+                host.stats.video_frames++;
+                host.stats.sent_bytes += au.length;
+                this.session.send("v:chunk", [key, au]);
+            });
+        }, host.video);
+    }
+
+    video_tick(now)
+    {
+        const host = this.host;
+        const moving = this.dirty_min < this.dirty_max;
+        if(moving)
+        {
+            // the motion measure keeps running so the episode can end
+            const tiles = this.changed_tiles();
+            this.copy_tiles(tiles);
+            const changed = tiles.length;
+            const total = Math.ceil(host.width / TILE_W) * Math.ceil(host.height / TILE_H);
+            if(changed / total < VIDEO_EXIT_FRACTION) this.video_calm_frames++;
+            else this.video_calm_frames = 0;
+            if(changed) this.video_last_motion = now;
+            this.video_pending = this.video_pending || changed > 0;
+        }
+
+        if(now - this.video_last_motion > VIDEO_EXIT_QUIET_MS || this.video_calm_frames >= VIDEO_EXIT_CALM_FRAMES)
+        {
+            this.stop_video(true);
+            return;
+        }
+
+        if(this.video_pending && this.video_in_flight < VIDEO_MAX_IN_FLIGHT && now - this.video_last_encode >= 1000 / VIDEO_FPS - 2)
+        {
+            this.video_pending = false;
+            this.video_last_encode = now;
+            this.video_in_flight++;
+            const s = host.shadow;
+            // the frame we encode is what the viewer will see, so nothing is "sent" losslessly
+            this.video.encode(new Uint8Array(s.buffer, s.byteOffset, s.byteLength).slice());
+        }
+    }
+
+    /**
+     * @param {boolean} refresh  follow with a lossless refresh of the whole
+     *                           screen, replacing what the video approximated
+     */
+    stop_video(refresh)
+    {
+        const video = this.video;
+        this.video = null;
+        this.video_state = refresh ? "ending" : "off";
+        const generation = this.host.generation;
+        if(!video) return;
+
+        // let the encoder finish the frames it has, then tell the viewer
+        video.proc.stdin.end();
+        const done = new Promise(resolve =>
+        {
+            video.proc.on("exit", resolve);
+            setTimeout(resolve, 500);
+        });
+        this.chain = this.chain.then(() => done).then(() =>
+        {
+            video.close();
+            if(generation === this.host.generation) this.session.send("v:end", null);
+            this.sent.fill(0);
+            this.mark_all();
+            this.motion = [];
+            if(this.video_state === "ending") this.video_state = "off";
+        });
+    }
+
+    detach()
+    {
+        if(this.video) this.video.close();
+        this.video = null;
     }
 }

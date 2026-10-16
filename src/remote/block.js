@@ -10,11 +10,15 @@
 //   FileBackend    a host file, through node's fs. Works in node and in a
 //                  browser shell that exposes fs (electron, nw.js)
 //   BlobBackend    a File/Blob or a FileSystemFileHandle, read only
+//   HttpBackend    an image served over http with range requests (h3-edge
+//                  serves them over HTTP/3, where parallel requests share one
+//                  connection without blocking each other), read only
 //   RemoteBackend  a backend on the other end of a Session, served by BlockServer
 
 const BLOCK = 256;                  // unit of the write overlay, as in buffer.js
 const CHUNK = 64 * 1024;            // unit of reading and caching
-const MAX_READAHEAD = 16;           // chunks
+const MAX_READAHEAD = 32;           // chunks
+const PARALLEL_UNIT = 4;            // chunks per request when several are in flight
 const CACHE_LIMIT = 64 * 1024 * 1024;
 
 export class BlockBuffer
@@ -55,12 +59,24 @@ export class BlockBuffer
         const existing = this.loading.get(first);
         if(existing && count === 1) return existing;
 
-        // one backend read for the run of chunks not yet cached or loading
+        // the run of chunks not yet cached or loading
         let n = 0;
         const last_chunk = Math.ceil(this.byteLength / CHUNK);
         while(n < count && first + n < last_chunk && !this.cache.has(first + n) && !this.loading.has(first + n)) n++;
         if(!n) return this.loading.get(first) || Promise.resolve();
 
+        // split into requests of PARALLEL_UNIT chunks, all in flight at once:
+        // over HTTP/3 each is a stream of its own
+        const requests = [];
+        for(let i = 0; i < n; i += PARALLEL_UNIT)
+        {
+            requests.push(this.load_run(first + i, Math.min(PARALLEL_UNIT, n - i)));
+        }
+        return Promise.all(requests);
+    }
+
+    load_run(first, n)
+    {
         const offset = first * CHUNK;
         const len = Math.min(n * CHUNK, this.byteLength - offset);
         const read = this.backend.read(offset, len).then(bytes =>
@@ -72,6 +88,10 @@ export class BlockBuffer
                 this.insert(first + i, c);
             }
             return bytes;
+        }, err =>
+        {
+            for(let i = 0; i < n; i++) this.loading.delete(first + i);
+            throw err;
         });
         for(let i = 0; i < n; i++)
         {
@@ -310,6 +330,38 @@ export class BlobBackend
     async read(offset, len)
     {
         return new Uint8Array(await this.blob.slice(offset, offset + len).arrayBuffer());
+    }
+
+    write()
+    {
+        return Promise.reject(new Error("read only"));
+    }
+}
+
+export class HttpBackend
+{
+    static async open(url)
+    {
+        const response = await fetch(url, { method: "HEAD" });
+        if(!response.ok) throw new Error(url + ": " + response.status);
+        return new HttpBackend(url, +response.headers.get("content-length"));
+    }
+
+    constructor(url, size)
+    {
+        this.url = url;
+        this.size = size;
+        this.readonly = true;
+    }
+
+    async read(offset, len)
+    {
+        const response = await fetch(this.url, { headers: { range: `bytes=${offset}-${offset + len - 1}` } });
+        if(response.status !== 206 && !(response.status === 200 && offset === 0 && len === this.size))
+        {
+            throw new Error(this.url + ": range request answered " + response.status);
+        }
+        return new Uint8Array(await response.arrayBuffer());
     }
 
     write()

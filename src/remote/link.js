@@ -1,56 +1,163 @@
-/* global queueMicrotask */
-// A message session over any ordered, reliable byte transport (websocket,
-// MessagePort, a socket pair in tests).
+// A message session over a stream multiplexer (see mux.js).
 //
-// Messages queued during one turn of the event loop go out as one frame:
-// the emulator emits bursts of small messages (serial bytes, screen ops,
-// input echoes) and one websocket frame per message would dominate the cost.
+// Messages go out on one of a few long lived streams chosen by their name,
+// so unrelated traffic never queues behind each other:
+//
+//   ctl     hello/welcome, input, bus messages        (bidi, opened by the viewer)
+//   screen  "s:" and "v:" messages, in order          (uni, from the machine)
+//   audio   "a:" messages                             (uni, from the machine)
+//
+// and every rpc call runs on a fresh bidirectional stream of its own, so disk
+// reads and state transfers proceed in parallel with each other and with the
+// screen. Within a stream, messages queued during one turn of the event loop
+// go out as one frame.
+
+/* global queueMicrotask */
 
 import { Writer, decode_frame } from "./codec.js";
+import { WsMux, WebTransportMux } from "./mux.js";
 
-/**
- * transport:
- *   send(Uint8Array)
- *   close()
- *   buffered_amount() -> number    bytes not yet handed to the network
- *   onmessage = function(Uint8Array)
- *   onclose = function()
- */
-export class Session
+const text_encoder = new TextEncoder();
+const text_decoder = new TextDecoder();
+
+function channel_of(name)
 {
-    constructor(transport)
+    const c = name.charCodeAt(0);
+    if(name.charCodeAt(1) === 58 /* : */)
     {
-        this.transport = transport;
-        this.handlers = new Map();
+        if(c === 115 /* s */ || c === 118 /* v */) return "screen";
+        if(c === 97 /* a */) return "audio";
+    }
+    return "ctl";
+}
+
+class Channel
+{
+    constructor(session, label)
+    {
+        this.session = session;
+        this.label = label;
         this.writer = new Writer(64 * 1024);
         this.queued = 0;
+        this.stream = null;
+        this.opening = null;
         this.flush_scheduled = false;
+    }
+
+    send(name, value)
+    {
+        this.writer.message(name, value);
+        this.queued++;
+        if(!this.flush_scheduled)
+        {
+            this.flush_scheduled = true;
+            queueMicrotask(() => this.flush());
+        }
+    }
+
+    flush()
+    {
+        this.flush_scheduled = false;
+        if(!this.queued || this.session.closed) return;
+        if(!this.stream)
+        {
+            if(!this.opening)
+            {
+                // the first frame on a stream names it
+                this.opening = this.session.mux.open(this.label === "ctl" ? "bidi" : "uni").then(stream =>
+                {
+                    stream.write(text_encoder.encode(this.label));
+                    this.attach(stream);
+                    this.flush();
+                }, () => this.session.handle_close());
+            }
+            return;
+        }
+        this.queued = 0;
+        const frame = this.writer.take();
+        this.session.bytes_sent += frame.length;
+        this.stream.write(frame);
+    }
+
+    attach(stream)
+    {
+        this.stream = stream;
+        this.session.listen(stream);
+        if(this.label === "ctl")
+        {
+            stream.onend = () => this.session.handle_close();
+        }
+    }
+}
+
+export class Session
+{
+    /**
+     * @param {Object} mux
+     * @param {boolean} initiator  the viewer side, which opens the control stream
+     */
+    constructor(mux, initiator)
+    {
+        this.mux = mux;
+        this.handlers = new Map();
+        this.channels = new Map();
         this.closed = false;
 
         this.rpc_next_id = 1;
-        this.rpc_pending = new Map();
         this.rpc_methods = new Map();
-
         this.close_listeners = [];
 
         this.bytes_sent = 0;
         this.bytes_received = 0;
 
-        transport.onmessage = bytes =>
-        {
-            this.bytes_received += bytes.length;
-            decode_frame(bytes, (name, value) => this.dispatch(name, value));
-        };
-        transport.onclose = () => this.handle_close();
+        mux.onstream = stream => this.accept(stream);
+        mux.onclose = () => this.handle_close();
 
-        this.on("rpc", ([id, method, args]) => this.handle_rpc(id, method, args));
-        this.on("rpc-result", ([id, ok, value]) =>
+        if(initiator)
         {
-            const pending = this.rpc_pending.get(id);
-            if(!pending) return;
-            this.rpc_pending.delete(id);
-            ok ? pending.resolve(value) : pending.reject(new Error(value));
-        });
+            // open the control stream now: its arrival is how the other side learns of us
+            this.channel("ctl").send("hello-stream", null);
+        }
+    }
+
+    channel(label)
+    {
+        let c = this.channels.get(label);
+        if(!c)
+        {
+            c = new Channel(this, label);
+            this.channels.set(label, c);
+        }
+        return c;
+    }
+
+    accept(stream)
+    {
+        stream.next_frame().then(first =>
+        {
+            const label = text_decoder.decode(first);
+            if(label === "rpc")
+            {
+                this.serve_rpc(stream);
+                return;
+            }
+            if(label === "ctl")
+            {
+                this.channel("ctl").attach(stream);
+                // the opener may have sent more right after the label
+                return;
+            }
+            this.listen(stream);
+        }, () => {});
+    }
+
+    listen(stream)
+    {
+        stream.onframe = frame =>
+        {
+            this.bytes_received += frame.length + 4;
+            decode_frame(frame, (name, value) => this.dispatch(name, value));
+        };
     }
 
     on(name, fn)
@@ -74,6 +181,11 @@ export class Session
 
     onclose(fn)
     {
+        if(this.closed)
+        {
+            fn();
+            return;
+        }
         this.close_listeners.push(fn);
     }
 
@@ -87,42 +199,32 @@ export class Session
         }
     }
 
-    /** Queue a message; it goes out at the end of the current turn. */
+    /** Queue a message on its channel; it goes out at the end of the current turn. */
     send(name, value)
     {
         if(this.closed) return;
-        this.writer.message(name, value);
-        this.queued++;
-        if(!this.flush_scheduled)
-        {
-            this.flush_scheduled = true;
-            queueMicrotask(() => this.flush());
-        }
+        this.channel(channel_of(name)).send(name, value);
     }
 
-    flush()
+    /** Call a method on the other side, on a stream of its own. */
+    async call(method, ...args)
     {
-        this.flush_scheduled = false;
-        if(!this.queued || this.closed) return;
-        this.queued = 0;
-        const frame = this.writer.take();
-        this.bytes_sent += frame.length;
-        this.transport.send(frame);
-    }
-
-    buffered_amount()
-    {
-        return this.transport.buffered_amount();
-    }
-
-    call(method, ...args)
-    {
-        const id = this.rpc_next_id++;
-        return new Promise((resolve, reject) =>
-        {
-            this.rpc_pending.set(id, { resolve, reject });
-            this.send("rpc", [id, method, args]);
-        });
+        if(this.closed) throw new Error("link closed");
+        const stream = await this.mux.open("bidi");
+        stream.write(text_encoder.encode("rpc"));
+        const w = new Writer(256);
+        w.message("rpc", [method, args]);
+        const request = w.take();
+        this.bytes_sent += request.length;
+        stream.write(request);
+        const response = await stream.next_frame();
+        this.bytes_received += response.length;
+        stream.end();
+        let result;
+        decode_frame(response, (name, value) => { result = value; });
+        const [ok, value] = result;
+        if(!ok) throw new Error(value);
+        return value;
     }
 
     handle(method, fn)
@@ -130,42 +232,56 @@ export class Session
         this.rpc_methods.set(method, fn);
     }
 
-    async handle_rpc(id, method, args)
+    async serve_rpc(stream)
     {
-        const fn = this.rpc_methods.get(method);
+        let request;
         try
         {
-            if(!fn) throw new Error("no such method: " + method);
-            this.send("rpc-result", [id, true, await fn(...args)]);
+            request = await stream.next_frame();
         }
         catch(e)
         {
-            this.send("rpc-result", [id, false, String(e && e.message || e)]);
+            return;
         }
+        let call;
+        decode_frame(request, (name, value) => { call = value; });
+        const [method, args] = call;
+        const w = new Writer(256);
+        try
+        {
+            const fn = this.rpc_methods.get(method);
+            if(!fn) throw new Error("no such method: " + method);
+            w.message("rpc-result", [true, await fn(...args)]);
+        }
+        catch(e)
+        {
+            w.message("rpc-result", [false, String(e && e.message || e)]);
+        }
+        const response = w.take();
+        this.bytes_sent += response.length;
+        stream.write(response);
+        stream.end();
     }
 
     handle_close()
     {
         if(this.closed) return;
         this.closed = true;
-        for(const { reject } of this.rpc_pending.values())
-        {
-            reject(new Error("link closed"));
-        }
-        this.rpc_pending.clear();
-        for(const fn of this.close_listeners) fn();
+        const listeners = this.close_listeners;
+        this.close_listeners = [];
+        for(const fn of listeners) fn();
     }
 
     close()
     {
-        this.flush();
-        this.transport.close();
+        for(const c of this.channels.values()) c.flush();
+        this.mux.close();
         this.handle_close();
     }
 }
 
 /**
- * Wrap a browser (or node >= 22 client) WebSocket.
+ * Wrap a WebSocket (browser, or node >= 22 client) as a message transport.
  * @param {WebSocket} ws
  */
 export function websocket_transport(ws)
@@ -174,7 +290,6 @@ export function websocket_transport(ws)
     const transport = {
         send: bytes => ws.send(bytes),
         close: () => ws.close(),
-        buffered_amount: () => ws.bufferedAmount,
         onmessage: null,
         onclose: null,
     };
@@ -190,33 +305,34 @@ export function websocket_transport(ws)
     return transport;
 }
 
-/**
- * Wrap a MessagePort or Worker (an emulator running in a worker of the same page).
- */
-export function message_port_transport(port)
-{
-    const transport = {
-        send: bytes => port.postMessage(bytes, [bytes.buffer]),
-        close: () => port.close ? port.close() : port.terminate(),
-        buffered_amount: () => 0,
-        onmessage: null,
-        onclose: null,
-    };
-    port.onmessage = e => transport.onmessage(e.data);
-    return transport;
-}
-
-/**
- * Open a websocket and resolve with a session once it is connected.
- * @param {string} url
- */
-export function connect(url)
+function connect_websocket(url)
 {
     return new Promise((resolve, reject) =>
     {
         const ws = new WebSocket(url);
         ws.binaryType = "arraybuffer";
-        ws.addEventListener("open", () => resolve(new Session(websocket_transport(ws))), { once: true });
-        ws.addEventListener("error", e => reject(new Error("websocket to " + url + " failed")), { once: true });
+        ws.addEventListener("open", () => resolve(new Session(new WsMux(websocket_transport(ws), true), true)), { once: true });
+        ws.addEventListener("error", () => reject(new Error("websocket to " + url + " failed")), { once: true });
     });
+}
+
+/**
+ * Connect a viewer session. https:// urls use WebTransport (HTTP/3);
+ * ws:// and wss:// urls use the websocket fallback.
+ * @param {string} url
+ * @param {Object=} options  for WebTransport: { serverCertificateHashes }
+ */
+export async function connect(url, options)
+{
+    if(url.startsWith("https://"))
+    {
+        return new Session(await WebTransportMux.connect(url, options), true);
+    }
+    return connect_websocket(url);
+}
+
+/** Machine side of a websocket fallback connection. */
+export function accept_websocket(transport)
+{
+    return new Session(new WsMux(transport, false), false);
 }

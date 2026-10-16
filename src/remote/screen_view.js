@@ -5,7 +5,7 @@ import { decompress } from "./compress.js";
 import {
     OP_SET_MODE, OP_CLEAR_TEXT_STATE, OP_SET_SIZE_TEXT, OP_SET_SIZE_GRAPHICAL,
     OP_SET_FONT_PAGE, OP_CLEAR_SCREEN, OP_CURSOR, OP_CURSOR_SCANLINE, OP_FONT,
-} from "./screen_host.js";
+} from "./screen_ops.js";
 
 function make_image_data(width, height)
 {
@@ -14,13 +14,18 @@ function make_image_data(width, height)
     return typeof ImageData !== "undefined" ? new ImageData(data, width, height) : { data, width, height };
 }
 
+/* global VideoDecoder, EncodedVideoChunk */
+
 export class ScreenView
 {
     /**
      * @param {Object} adapter   a screen adapter
      * @param {Session} session
+     * @param {CanvasRenderingContext2D=} canvas_context  the adapter's canvas; video
+     *     frames are drawn there directly. Without one (or without WebCodecs) the
+     *     machine is told not to send video.
      */
-    constructor(adapter, session)
+    constructor(adapter, session, canvas_context)
     {
         this.adapter = adapter;
         this.session = session;
@@ -36,7 +41,11 @@ export class ScreenView
         this.image = null;
 
         this.chain = Promise.resolve();
-        this.stats = { frames: 0, bytes: 0, decode_ms: 0, last_frame_at: 0 };
+        this.stats = { frames: 0, video_frames: 0, bytes: 0, decode_ms: 0, last_frame_at: 0 };
+
+        this.canvas_context = canvas_context || null;
+        this.decoder = null;
+        this.video_timestamp = 0;
         this.on_frame = null;
 
         session.on("s:font", ([version, bitmap]) =>
@@ -52,6 +61,75 @@ export class ScreenView
             const pending = decompress(msg[6]);
             this.chain = this.chain.then(() => pending).then(raw => this.apply_frame(msg, raw));
         });
+
+        session.on("v:start", msg => { this.chain = this.chain.then(() => this.video_start(msg)); });
+        session.on("v:chunk", msg => { this.chain = this.chain.then(() => this.video_chunk(msg)); });
+        // lossless tiles that follow must land after the last video frame is drawn
+        session.on("v:end", () => { this.chain = this.chain.then(() => this.video_end()); });
+    }
+
+    /** Whether this viewer can take video; sent to the machine in hello. */
+    supports_video()
+    {
+        return !!this.canvas_context && typeof VideoDecoder !== "undefined";
+    }
+
+    async video_start([width, height, codec])
+    {
+        if(this.decoder) this.video_end();
+        const config = { codec, codedWidth: width & ~1, codedHeight: height & ~1, optimizeForLatency: true };
+        const support = await VideoDecoder.isConfigSupported(config).catch(() => ({ supported: false }));
+        if(!support.supported)
+        {
+            this.session.send("v:fail", "unsupported " + codec);
+            return;
+        }
+        this.decoder = new VideoDecoder({
+            output: frame =>
+            {
+                this.canvas_context.drawImage(frame, 0, 0);
+                frame.close();
+                this.stats.frames++;
+                this.stats.video_frames++;
+                this.stats.last_frame_at = performance.now();
+                this.on_frame && this.on_frame(-1);
+                this.session.send("v:ack", null);
+            },
+            error: e =>
+            {
+                this.decoder = null;
+                this.session.send("v:fail", String(e && e.message || e));
+            },
+        });
+        this.decoder.configure(config);
+    }
+
+    video_chunk([key, data])
+    {
+        if(!this.decoder || this.decoder.state !== "configured")
+        {
+            // keep the machine's flow control moving even when not decoding
+            this.session.send("v:ack", null);
+            return;
+        }
+        this.video_timestamp += 33333;
+        this.decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: this.video_timestamp, data }));
+    }
+
+    async video_end()
+    {
+        const decoder = this.decoder;
+        this.decoder = null;
+        if(!decoder || decoder.state === "closed") return;
+        try
+        {
+            await decoder.flush();
+        }
+        catch(e)
+        {
+            // already failed; the lossless refresh that follows repairs the screen
+        }
+        if(decoder.state !== "closed") decoder.close();
     }
 
     apply_ops([ops, rows])

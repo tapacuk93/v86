@@ -17,7 +17,7 @@ import { connect } from "./link.js";
 import { ScreenView } from "./screen_view.js";
 import { attach_audio_sink } from "./audio.js";
 import { BlobBackend, serve_blocks } from "./block.js";
-import { TO_VIEWER, TO_MACHINE } from "./host.js";
+import { TO_VIEWER, TO_MACHINE } from "./bus_names.js";
 
 const HAS_DOM = typeof window !== "undefined" && typeof document !== "undefined";
 
@@ -32,7 +32,11 @@ export class RemoteV86
      *   disks: (Object|undefined),     slot -> File | FileSystemFileHandle | backend
      *   disable_speaker: (boolean|undefined),
      *   reconnect: (boolean|undefined),
+     *   certificate_hash: (string|undefined),  base64 sha-256 of a self-signed server certificate
      * }} options
+     *
+     * url: https://host:port/wt for WebTransport over HTTP/3, or ws(s)://... for
+     * the websocket fallback
      */
     constructor(options)
     {
@@ -90,10 +94,14 @@ export class RemoteV86
 
     async connect()
     {
-        const session = await connect(this.options.url);
+        const hash = this.options.certificate_hash;
+        const session = await connect(this.options.url, hash ? {
+            serverCertificateHashes: [{ algorithm: "sha-256", value: Uint8Array.from(globalThis.atob(hash), c => c.charCodeAt(0)) }],
+        } : undefined);
         this.session = session;
 
-        this.view = new ScreenView(this.screen_adapter, session);
+        const canvas = this.options.screen_container && this.options.screen_container.querySelector("canvas");
+        this.view = new ScreenView(this.screen_adapter, session, canvas ? canvas.getContext("2d", { alpha: false }) : null);
         attach_audio_sink(session, this.machine_bus);
         for(const name of TO_VIEWER)
         {
@@ -103,6 +111,7 @@ export class RemoteV86
 
         const welcome = new Promise(resolve => session.on("welcome", resolve));
         session.send("hello", {
+            video: this.view.supports_video(),
             disks: [...this.backends].map(([name, b]) => ({ name, size: b.size, readonly: !!b.readonly })),
         });
 
