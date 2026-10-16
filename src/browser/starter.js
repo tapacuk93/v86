@@ -304,7 +304,12 @@ V86.prototype.continue_init = async function(emulator, options)
         this.absolute_pointer_enabled = enabled;
     }, this);
 
-    if(screen_options.container)
+    if(screen_options.adapter)
+    {
+        // a caller supplied adapter, e.g. one that streams the screen elsewhere
+        this.screen_adapter = screen_options.adapter;
+    }
+    else if(screen_options.container)
     {
         this.screen_adapter = new ScreenAdapter(screen_options, () => this.v86.cpu.devices.vga && this.v86.cpu.devices.vga.screen_fill_buffer());
     }

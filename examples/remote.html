@@ -1,0 +1,88 @@
+<!doctype html>
+<title>v86 remote</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+    body { background: #111; color: #ccc; font: 13px system-ui, sans-serif; margin: 0; padding: 12px 16px; }
+    #bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+    #bar button, #bar label { background: #2a2a2a; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 4px 10px; font: inherit; cursor: pointer; }
+    #status { font-variant-numeric: tabular-nums; color: #8c8; }
+    #screen_container { display: inline-block; }
+    #screen_container canvas { image-rendering: pixelated; }
+    .cursor { animation: none; }
+</style>
+<script>window.DEBUG = false;</script>
+
+<div id="bar">
+    <button id="cad">Ctrl+Alt+Del</button>
+    <button id="enter">Enter</button>
+    <button id="fullscreen">Fullscreen</button>
+    <label id="disk_label" hidden>Disk image <input id="disk" type="file" hidden></label>
+    <span id="status">connecting…</span>
+</div>
+
+<div id="screen_container">
+    <div style="white-space: pre; font: 14px monospace; line-height: 14px"></div>
+    <canvas style="display: none"></canvas>
+</div>
+
+<script type="module">
+import { RemoteV86 } from "../src/remote/client.js";
+
+const status = document.getElementById("status");
+const params = new URLSearchParams(location.search);
+const ws_url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
+
+function start(disks)
+{
+    const emulator = window.emulator = new RemoteV86({
+        url: ws_url,
+        screen_container: document.getElementById("screen_container"),
+        disks,
+    });
+
+    emulator.ready.then(welcome =>
+    {
+        if(welcome.error)
+        {
+            status.textContent = welcome.error;
+            document.getElementById("disk_label").hidden = false;
+            emulator.destroy();
+            return;
+        }
+        status.textContent = "connected";
+    }, e => { status.textContent = String(e.message || e); });
+
+    // frame rate as seen here, which is what matters
+    let frames = 0, bytes = 0;
+    setInterval(async () =>
+    {
+        const view = emulator.view;
+        if(!view || !emulator.session) return;
+        const f = view.stats.frames, b = emulator.session.bytes_received;
+        let line = `${view.width ? view.width + "×" + view.height : "text"}  ${(f - frames)} fps  ${((b - bytes) / 1024).toFixed(0)} kB/s`;
+        frames = f; bytes = b;
+        try
+        {
+            const s = await emulator.stats();
+            line += `  encode ${(s.frames ? s.encode_ms / s.frames : 0).toFixed(1)} ms/frame`;
+        }
+        catch(e) {}
+        status.textContent = line;
+    }, 1000);
+
+    document.getElementById("cad").onclick = () => emulator.keyboard_send_scancodes([0x1D, 0x38, 0xE0, 0x53, 0xE0, 0xD3, 0xB8, 0x9D]);
+    document.getElementById("enter").onclick = () => emulator.keyboard_send_scancodes([0x1C, 0x9C]);
+    document.getElementById("fullscreen").onclick = () => document.getElementById("screen_container").requestFullscreen();
+}
+
+document.getElementById("disk").onchange = e =>
+{
+    const file = e.target.files[0];
+    if(!file) return;
+    const slot = params.get("slot") || (file.name.endsWith(".iso") ? "cdrom" : "hda");
+    document.getElementById("disk_label").hidden = true;
+    start({ [slot]: file });
+};
+
+start({});
+</script>

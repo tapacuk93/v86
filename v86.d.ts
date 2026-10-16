@@ -108,6 +108,13 @@ export type ScreenConfig =
         container?: HTMLElement | null;
 
         /**
+         * A screen adapter object to use instead of the built-in ones, for
+         * example one that streams the screen to a remote viewer. Takes
+         * precedence over `container`.
+         */
+        adapter?: object;
+
+        /**
          * Encoding for text mode screen
          * @default "cp437"
          */
