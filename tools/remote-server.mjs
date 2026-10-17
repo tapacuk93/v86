@@ -129,9 +129,10 @@ if(!opt.no_edge)
         console.error("build/h3-edge is missing: (cd tools/h3-edge && go build -o ../../build/h3-edge .)");
         process.exit(1);
     }
-    const edge_args = ["-listen", opt.h3 || "127.0.0.1:8443", "-root", root, "-backend", socket_path];
+    const edge_args = ["-listen", opt.h3 || "127.0.0.1:8443", "-root", root, "-backend", socket_path, "-exit-with-stdin"];
     if(opt.cert) edge_args.push("-cert", opt.cert, "-key", opt.key);
-    edge = spawn(edge_bin, edge_args, { stdio: ["ignore", "inherit", "inherit"] });
+    // stdin is a pipe the edge watches: if this process dies however it dies, the edge follows
+    edge = spawn(edge_bin, edge_args, { stdio: ["pipe", "inherit", "inherit"] });
     edge.on("exit", code =>
     {
         console.error("h3-edge exited with " + code);

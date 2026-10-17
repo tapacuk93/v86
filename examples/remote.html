@@ -16,6 +16,7 @@
     <button id="cad">Ctrl+Alt+Del</button>
     <button id="enter">Enter</button>
     <button id="fullscreen">Fullscreen</button>
+    <button id="move" title="Move the running machine between the server and this browser (live migration)">Run here</button>
     <label id="disk_label" hidden>Disk image <input id="disk" type="file" hidden></label>
     <span id="status">connecting…</span>
 </div>
@@ -86,7 +87,7 @@ async function start(disks)
         if(!view || !emulator.session) return;
         const f = view.stats.frames, v = view.stats.video_frames, b = emulator.session.bytes_received;
         const link = link_url.startsWith("https:") ? "webtransport/h3" : "websocket";
-        status.textContent = `page ${page_protocol}, link ${link}  ` +
+        status.textContent = `${emulator.location === "here" ? "running here" : "running on server"}, page ${page_protocol}, link ${link}  ` +
             `${view.width ? view.width + "×" + view.height : "text"}  ${f - frames} fps (${v - video} video)  ` +
             `${((b - bytes) / 1024).toFixed(0)} kB/s`;
         frames = f; video = v; bytes = b;
@@ -95,6 +96,26 @@ async function start(disks)
     document.getElementById("cad").onclick = () => emulator.keyboard_send_scancodes([0x1D, 0x38, 0xE0, 0x53, 0xE0, 0xD3, 0xB8, 0x9D]);
     document.getElementById("enter").onclick = () => emulator.keyboard_send_scancodes([0x1C, 0x9C]);
     document.getElementById("fullscreen").onclick = () => document.getElementById("screen_container").requestFullscreen();
+
+    const move = document.getElementById("move");
+    move.onclick = async () =>
+    {
+        move.disabled = true;
+        const here = emulator.location === "here";
+        move.textContent = here ? "Moving to server…" : "Moving here…";
+        try
+        {
+            const s = here ? await emulator.migrate_to_server() : await emulator.migrate_here();
+            console.log("migration", s);
+            move.title = `last move: ${s.rounds.length} passes, ${(s.wire_bytes / 1048576).toFixed(1)} MB, downtime ${s.downtime_ms.toFixed(0)} ms`;
+        }
+        catch(e)
+        {
+            move.title = "move failed: " + e.message;
+        }
+        move.textContent = emulator.location === "here" ? "Run on server" : "Run here";
+        move.disabled = false;
+    };
     return emulator;
 }
 

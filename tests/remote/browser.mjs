@@ -8,6 +8,8 @@
 //   WebTransport, full-motion content was sent as video and decoded with
 //   WebCodecs, and that afterwards the canvas equals the machine's
 //   framebuffer pixel for pixel (the lossless refresh replaced the video).
+// migrate: linux booted on the server, moved into the browser by live
+//   migration while a loop runs, used there, then moved back and used again.
 // kolibri: a real emulator (tools/remote-server.mjs) whose floppy the browser
 //   provides, fetched from the edge over HTTP/3 range requests and served to
 //   the machine over WebTransport streams. Checks the guest reaches graphics.
@@ -32,7 +34,7 @@ const scenario = process.argv[2] || "synthetic";
 const ADDR = "127.0.0.1:" + (process.env.PORT || 8443);
 const SOCKET = root + "build/test-remote.sock";
 const children = [];
-process.on("exit", () => children.forEach(c => c.kill("SIGKILL")));
+process.on("exit", () => children.forEach(c => c.kill("SIGTERM")));
 process.on("SIGINT", () => process.exit(1));
 
 function run(cmd, args, label)
@@ -71,6 +73,12 @@ if(scenario === "synthetic")
     run("node", [root + "tests/remote/synthetic-host.mjs", SOCKET], "host");
     await until("synthetic host", () => fs.existsSync(SOCKET), 10);
     edge = run(root + "build/h3-edge", ["-listen", ADDR, "-root", root, "-backend", SOCKET], "edge");
+}
+else if(scenario === "migrate")
+{
+    edge = run("node", [root + "tools/remote-server.mjs", "--cdrom", root + "images/linux4.iso",
+        "--wasm", process.env.WASM || root + "build/v86-nolm.wasm",
+        "--memory", "128", "--vga-memory", "8", "--h3", ADDR, "--socket", SOCKET], "host");
 }
 else
 {
@@ -159,6 +167,7 @@ try
     assert(protocols.every(p => p === "h3"), "not everything came over HTTP/3: " + JSON.stringify(counts));
 
     if(scenario === "synthetic") await synthetic();
+    else if(scenario === "migrate") await migrate();
     else await kolibri();
 
     const after = await evaluate(`performance.getEntriesByType("resource").map(r => r.nextHopProtocol)`);
@@ -169,6 +178,8 @@ catch(e)
 {
     console.error("FAILED:", e.message);
     console.error(console_lines.slice(-20).join("\n"));
+    const screen = await evaluate("window.emulator ? emulator.screen_adapter.get_text_screen().join('\\n') : ''").catch(() => "");
+    if(screen.trim()) console.error("screen in the browser:\n" + screen);
     process.exitCode = 1;
 }
 finally
@@ -237,4 +248,51 @@ async function kolibri()
     const disk_fetches = await evaluate(`performance.getEntriesByType("resource").filter(r => r.name.includes("kolibri.img")).map(r => r.nextHopProtocol)`);
     console.log(`floppy: ${disk_fetches.length} range requests, protocols ${[...new Set(disk_fetches)].join(",")}`);
     assert(disk_fetches.length > 0 && disk_fetches.every(p => p === "h3"));
+}
+
+async function migrate()
+{
+    await evaluate("start_remote({}).then(() => true)");
+    const welcome = await evaluate("emulator.ready.then(w => w)");
+    assert(!welcome.error, welcome.error);
+    const text = "emulator.screen_adapter.get_text_screen().join('\\n')";
+    await until("a shell prompt (on the server)", () => evaluate(`/~%/.test(${text})`), 120);
+    console.log("linux booted on the server");
+
+    // busy guest while it moves
+    await evaluate(`emulator.keyboard_send_text("i=0; while [ $i -lt 300000 ]; do i=$((i+1)); [ $((i % 20000)) = 0 ] && echo tick $i; done; echo loop-$((1+1))-done\\n"), true`);
+    await new Promise(r => setTimeout(r, 1500));
+
+    const here = await evaluate("emulator.migrate_here()", 300);
+    console.log(`server -> browser: ${here.rounds.length} passes ${JSON.stringify(here.rounds.map(b => +(b / 1048576).toFixed(1)))} MB, ` +
+        `${(here.wire_bytes / 1048576).toFixed(1)} MB on the wire in ${here.fragments} fragments, ` +
+        `downtime ${here.downtime_ms.toFixed(0)} ms of ${here.total_ms.toFixed(0)} ms`);
+    assert.equal(await evaluate("emulator.location"), "here");
+    assert.equal(await evaluate("emulator.is_running()"), true);
+    const host_stats = await evaluate("emulator.stats()");
+    assert.equal(host_stats.location, "viewer", "the server should know the machine left");
+
+    const probe = () => evaluate(`({ running: emulator.local.is_running(), instructions: emulator.local.v86.cpu.instruction_counter[0] >>> 0,
+        tail: emulator.screen_adapter.get_text_screen().filter(l => l.trim()).slice(-3) })`);
+    // watch it run here (polling also keeps headless chrome from throttling the page's timers)
+    for(let i = 0; i < 3; i++)
+    {
+        await new Promise(r => setTimeout(r, 2000));
+        const p = await probe();
+        assert(p.running, "the machine is not running in the browser");
+        console.log(`in the browser: ${(p.instructions / 1e6).toFixed(0)}M instructions, last line "${p.tail.slice(-1)[0].trim()}"`);
+    }
+    await until("the loop to finish in the browser", () => evaluate(`/loop-2-done/.test(${text})`), 180);
+    await evaluate(`emulator.keyboard_send_text("echo browser-$((6*7))\\n"), true`);
+    await until("the guest to answer in the browser", () => evaluate(`/browser-42/.test(${text})`), 60);
+    console.log("ok - the guest carried on in the browser and ran a command there (cdrom read from the server over h3)");
+
+    const back = await evaluate("emulator.migrate_to_server()", 300);
+    console.log(`browser -> server: ${back.rounds.length} passes, ${(back.wire_bytes / 1048576).toFixed(1)} MB on the wire, ` +
+        `downtime ${back.downtime_ms.toFixed(0)} ms of ${back.total_ms.toFixed(0)} ms`);
+    assert.equal(await evaluate("emulator.location"), "host");
+    assert.equal((await evaluate("emulator.stats()")).location, "here");
+    await evaluate(`emulator.keyboard_send_text("echo server-$((7*6))\\n"), true`);
+    await until("the guest to answer on the server", () => evaluate(`/server-42/.test(${text})`), 60);
+    console.log("ok - moved back: the guest runs on the server again and its screen streams to the browser");
 }

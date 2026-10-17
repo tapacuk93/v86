@@ -189,6 +189,7 @@ RemoteScreenAdapter.prototype.set_scale = function() {};
 RemoteScreenAdapter.prototype.destroy = function()
 {
     this.ticker && clearInterval(this.ticker);
+    this.ticker = null;
     for(const v of this.viewers) v.detach();
 };
 RemoteScreenAdapter.prototype.pause = function() { this.paused = true; };
@@ -262,8 +263,9 @@ RemoteScreenAdapter.prototype.get_text_row = function(y)
  */
 RemoteScreenAdapter.prototype.start = function(fill, hz = 60)
 {
+    // called again when a new machine takes over this adapter
     this.fill = fill;
-    this.ticker = setInterval(() => this.tick(), 1000 / hz);
+    if(!this.ticker) this.ticker = setInterval(() => this.tick(), 1000 / hz);
 };
 
 RemoteScreenAdapter.prototype.tick = function()

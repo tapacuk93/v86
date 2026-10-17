@@ -71,6 +71,7 @@ var (
 	cert    = flag.String("cert", "", "certificate (PEM); self-signed if empty")
 	key     = flag.String("key", "", "private key (PEM)")
 	origins = flag.String("origins", "", "comma separated extra origins allowed to open WebTransport sessions")
+	parent  = flag.Bool("exit-with-stdin", false, "exit when stdin closes (set when a parent process owns this one)")
 )
 
 // served paths, as in tools/remote-server.mjs, plus what a browser-run machine needs
@@ -78,6 +79,15 @@ var servedPrefixes = []string{"/examples/", "/src/", "/lib/", "/bios/", "/build/
 
 func main() {
 	flag.Parse()
+
+	if *parent {
+		// the parent holds the other end of stdin; when it dies, so do we
+		go func() {
+			io.Copy(io.Discard, os.Stdin)
+			log.Printf("parent gone, exiting")
+			os.Exit(0)
+		}()
+	}
 
 	tlsConf, certHash, spkiHash := tlsConfig()
 

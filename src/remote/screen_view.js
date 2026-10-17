@@ -55,17 +55,23 @@ export class ScreenView
         });
         // ops and frames are applied in arrival order; frames decode
         // asynchronously, so ops queue behind any frame still decoding
-        session.on("s:ops", msg => { this.chain = this.chain.then(() => this.apply_ops(msg)); });
+        session.on("s:ops", msg => this.queue(() => this.apply_ops(msg)));
         session.on("s:frame", msg =>
         {
             const pending = decompress(msg[6]);
-            this.chain = this.chain.then(() => pending).then(raw => this.apply_frame(msg, raw));
+            this.queue(() => pending.then(raw => this.apply_frame(msg, raw)));
         });
 
-        session.on("v:start", msg => { this.chain = this.chain.then(() => this.video_start(msg)); });
-        session.on("v:chunk", msg => { this.chain = this.chain.then(() => this.video_chunk(msg)); });
+        session.on("v:start", msg => this.queue(() => this.video_start(msg)));
+        session.on("v:chunk", msg => this.queue(() => this.video_chunk(msg)));
         // lossless tiles that follow must land after the last video frame is drawn
-        session.on("v:end", () => { this.chain = this.chain.then(() => this.video_end()); });
+        session.on("v:end", () => this.queue(() => this.video_end()));
+    }
+
+    /** Run steps in arrival order; a step that fails is reported and does not stop the ones after it. */
+    queue(step)
+    {
+        this.chain = this.chain.then(step).catch(e => console.error("screen view:", e));
     }
 
     /** Whether this viewer can take video; sent to the machine in hello. */

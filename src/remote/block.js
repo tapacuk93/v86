@@ -21,8 +21,31 @@ const MAX_READAHEAD = 32;           // chunks
 const PARALLEL_UNIT = 4;            // chunks per request when several are in flight
 const CACHE_LIMIT = 64 * 1024 * 1024;
 
+// every live BlockBuffer, so that migration can wait for all disk activity to settle
+const live_buffers = new Set();
+
 export class BlockBuffer
 {
+    /**
+     * Resolves once no BlockBuffer has a read or write in flight, including
+     * any that the completions start. A machine being stopped for migration
+     * must reach this before its memory and device state are taken: a read
+     * completing later would write guest memory and device state behind the
+     * snapshot's back.
+     */
+    static async settle()
+    {
+        for(;;)
+        {
+            const pending = [];
+            for(const b of live_buffers) pending.push(...b.inflight);
+            if(!pending.length) return;
+            await Promise.allSettled(pending);
+            // let completion callbacks run, they may issue more
+            await new Promise(resolve => setTimeout(resolve, 0));
+        }
+    }
+
     /**
      * @param {Object} backend
      * @param {{ overlay: (boolean|undefined) }=} options
@@ -44,6 +67,9 @@ export class BlockBuffer
 
         this.next_sequential = -1;
         this.readahead = 1;
+
+        this.inflight = new Set();
+        live_buffers.add(this);
 
         this.onload = undefined;
         this.onprogress = undefined;
@@ -142,6 +168,19 @@ export class BlockBuffer
         return out;
     }
 
+    track(promise)
+    {
+        const p = promise.finally(() => this.inflight.delete(p));
+        this.inflight.add(p);
+        return p;
+    }
+
+    /** Stop counting this buffer (its machine is gone). */
+    release()
+    {
+        live_buffers.delete(this);
+    }
+
     get(offset, len, fn)
     {
         const cached = this.get_from_cache(offset, len);
@@ -174,24 +213,23 @@ export class BlockBuffer
         {
             if(!this.cache.has(i)) waits.push(this.load_chunks(i, last - i + 1));
         }
-        Promise.all(waits).then(() =>
+        // tracked until fn has run, since fn is what writes guest memory
+        this.track(Promise.all(waits).then(() =>
         {
             const out = this.get_from_cache(offset, len);
             if(out)
             {
                 fn(out);
+                return;
             }
-            else
+            // evicted between load and use (tiny cache limit); read directly
+            return this.backend.read(offset, len).then(bytes =>
             {
-                // evicted between load and use (tiny cache limit); read directly
-                this.backend.read(offset, len).then(bytes =>
-                {
-                    const copy = bytes.slice();
-                    this.apply_overlay(offset, copy);
-                    fn(copy);
-                });
-            }
-        });
+                const copy = bytes.slice();
+                this.apply_overlay(offset, copy);
+                fn(copy);
+            });
+        }));
     }
 
     get_and_cache(offset, len, fn)
@@ -236,13 +274,13 @@ export class BlockBuffer
             this.pending.set(first + i, b);
             blocks.push(b);
         }
-        this.backend.write(start, copy).then(() =>
+        this.track(this.backend.write(start, copy).then(() =>
         {
             for(let i = 0; i < count; i++)
             {
                 if(this.pending.get(first + i) === blocks[i]) this.pending.delete(first + i);
             }
-        });
+        }));
         fn();
     }
 
