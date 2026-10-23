@@ -815,7 +815,8 @@ pub unsafe fn instr_0F22(r: i32, creg: i32) {
                 *cr.offset(4) = data;
                 if data & CR4_PAE != 0
                     && !long_mode_enabled()
-                    && 0 != (*cr.offset(4) ^ data) & (CR4_PGE | CR4_PSE | CR4_SMEP)
+                    && 0 != (old_cr4 ^ data) & (CR4_PAE | CR4_PGE | CR4_PSE | CR4_SMEP)
+                    && *cr.offset(0) & CR0_PG != 0
                 {
                     load_pdpte(*cr.offset(3));
                 }
@@ -1196,18 +1197,6 @@ pub unsafe fn instr_0F30() {
     }
 
     match index {
-        MSR_EFER => {
-            let value = (high as u64) << 32 | (low as u32) as u64;
-            dbg_assert!(
-                value & !EFER_NXE == 0,
-                "Unimplemented EFER bits: {:#x}",
-                value
-            );
-            if value != *efer {
-                full_clear_tlb();
-            }
-            *efer = value;
-        },
         IA32_SYSENTER_CS => *sysenter_cs = low & 0xFFFF,
         IA32_SYSENTER_EIP => *sysenter_eip = low,
         IA32_SYSENTER_ESP => *sysenter_esp = low,
@@ -1321,11 +1310,6 @@ pub unsafe fn instr_0F32() {
     let mut high = 0;
 
     match index {
-        MSR_EFER => {
-            let val = *efer;
-            low = val as i32;
-            high = (val >> 32) as i32;
-        },
         IA32_SYSENTER_CS => low = *sysenter_cs,
         IA32_SYSENTER_EIP => low = *sysenter_eip,
         IA32_SYSENTER_ESP => low = *sysenter_esp,
@@ -3371,14 +3355,18 @@ pub unsafe fn instr_0FA2() {
 
         0x80000000 => {
             // maximum supported extended level
-            eax = 0x80000004u32 as i32;
+            eax = 0x80000008u32 as i32;
             // other registers are reserved
         },
 
         0x80000001 => {
             // extended processor signature and feature bits
             // eax (extended family/model/stepping) is reserved on intel
-            edx = 1 << 20; // nx
+            let vme = 0 << 1;
+            edx = (if true /* have fpu */ { 1 } else { 0 }) |      // fpu
+                vme | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6 |  // vme, pse, tsc, msr, pae
+                1 << 8 | 1 << 13 | 1 << 15 | 1 << 20 | // cx8, pge, cmov, nx
+                1 << 23 | 1 << 24; // mmx, fxsr
             if config::ENABLE_LONG_MODE {
                 edx |= 1 << 29; // lm
             }

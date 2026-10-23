@@ -242,8 +242,6 @@ pub const IA32_EFER: i32 = 0xC0000080u32 as i32;
 pub const IA32_KERNEL_GS_BASE: i32 = 0xC0000101u32 as i32;
 pub const MSR_AMD64_LS_CFG: i32 = 0xC0011020u32 as i32;
 pub const MSR_AMD64_DE_CFG: i32 = 0xC0011029u32 as i32;
-pub const MSR_EFER: i32 = 0xC0000080u32 as i32;
-pub const EFER_NXE: u64 = 1 << 11;
 
 pub const EFER_SCE: i32 = 1 << 0;
 pub const EFER_LME: i32 = 1 << 8;
@@ -2043,7 +2041,6 @@ pub unsafe fn translate_address(
     for_exec: bool,
     jit: bool,
     side_effects: bool,
-    is_instruction_fetch: bool,
 ) -> OrPageFault<u32> {
     let mut entry = tlb_data[(address as u32 >> 12) as usize];
     if entry
@@ -2115,7 +2112,6 @@ pub unsafe fn do_page_walk(
     for_exec: bool,
     jit: bool,
     side_effects: bool,
-    is_instruction_fetch: bool,
 ) -> OrPageFault<std::num::NonZeroI32> {
     let global;
     let mut allow_user = true;
@@ -2125,8 +2121,6 @@ pub unsafe fn do_page_walk(
 
     let cr0 = *cr;
     let cr4 = *cr.offset(4);
-    let nxe = *efer & EFER_NXE != 0;
-    let mut no_exec = false;
 
     // The nx bit only exists in the 64-bit entries used by pae paging, and is only interpreted
     // while efer.nxe is set. While it isn't, the same bit is reserved and must be zero.
@@ -2400,8 +2394,7 @@ pub unsafe fn do_page_walk(
         // of memory accesses
         tlb_data[page as usize] = tlb_entry;
 
-        let virt_page = Page::page_of(addr as u32);
-        jit::update_tlb_code(virt_page, Page::page_of(high));
+        jit::update_tlb_code(Page::page_of(addr as u32), Page::page_of(high));
     }
 
     Ok(if DEBUG {
@@ -2551,7 +2544,6 @@ pub unsafe fn trigger_pagefault(
             "page fault{} w={} u={} p={} i={} rsvd={} eip={:x} cr2={:x}",
             if jit { "jit" } else { "" },
             write as i32,
-            is_instruction_fetch as i32,
             user as i32,
             present as i32,
             fetch as i32,
@@ -2580,11 +2572,6 @@ pub unsafe fn trigger_pagefault(
     }
     else {
         *instruction_pointer = *previous_ip;
-        if DEBUG {
-            if js::cpu_exception_hook(CPU_EXCEPTION_PF) {
-                return;
-            }
-        }
         call_interrupt_vector(CPU_EXCEPTION_PF, false, Some(error_code));
     }
 }
@@ -4926,9 +4913,6 @@ pub unsafe fn reset_cpu() {
     *last_result = 0;
     *last_op1 = 0;
     *last_op_size = 0;
-
-    *pat = 0x0007_0406_0007_0406;
-    *efer = 0;
 
     set_tsc(0, 0);
 
