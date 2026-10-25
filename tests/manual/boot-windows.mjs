@@ -635,14 +635,20 @@ function screenshot(tag)
         // shoot, so dump the characters instead - that is what says which file bootmgr is on.
         // Straight out of the guest's text buffer at 0xB8000 rather than through the screen
         // adapter, which only sees characters that arrived as vga writes it recognised.
-        const mem = emulator.v86.cpu.mem8;
+        //
+        // Not out of guest ram at 0xB8000, which is what this once read: the vga window is mmio,
+        // and the characters live in the card's own memory, two bytes a cell from the start
+        // address. Reading ram there gave a blank screen for every text mode the guest drew - a
+        // boot sector's "An operating system wasn't found" among them, which is a whole diagnosis.
+        const mem = vga ? vga.vga_memory : emulator.v86.cpu.mem8;
+        const base = vga ? vga.start_address << 1 : 0xB8000;
         const rows = [];
         for(let y = 0; y < 25; y++)
         {
             let row = "";
             for(let x = 0; x < 80; x++)
             {
-                const c = mem[0xB8000 + (y * 80 + x) * 2];
+                const c = mem[base + (y * 80 + x) * 2];
                 row += c >= 0x20 && c < 0x7f ? String.fromCharCode(c) : " ";
             }
             rows.push(row.replace(/\s+$/, ""));
@@ -697,6 +703,7 @@ let wedged_at = null;
 let wedged_for = 0;
 let idle_at = null;
 let idle_for = 0;
+const REAL_MODE_IDLE_LIMIT_MS = 10 * 60 * 1000;
 
 const sampler = setInterval(() => {
     // Before the guard below, and before anything that could throw: a run that will not stop is
@@ -734,6 +741,18 @@ const sampler = setInterval(() => {
                 note(`[${stamp()}s] ** idle: halted at ${st.eip} with interrupts open, nothing waking it`);
                 try { emulator.v86.cpu.wm.exports["xdump_apic"] && emulator.v86.cpu.wm.exports["xdump_apic"](); }
                 catch(e) { note("  could not read the apic: " + e); }
+            }
+            // In real mode it is final. A kernel idles in hlt between interrupts and that is
+            // ordinary, but a boot sector that halts is a boot sector that has printed why it
+            // will not go on - "An operating system wasn't found" - and halts forever. A run that
+            // found an unbootable disk once ran for a day and a half of guest time doing this.
+            if(!(st.cr0 & 1) && idle_for * SAMPLE_MS >= REAL_MODE_IDLE_LIMIT_MS)
+            {
+                note(`[${stamp()}s] ** giving up: halted in real mode at ${st.eip} for ` +
+                     `${REAL_MODE_IDLE_LIMIT_MS / 60000} minutes`);
+                screenshot("halted");
+                finish();
+                return;
             }
         }
         else
