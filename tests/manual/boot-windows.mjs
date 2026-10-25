@@ -111,6 +111,10 @@ const VIRTUAL_KIPS = +process.env.VIRTUAL_KIPS || 30000;
 // interval between two timer interrupts varies by half either way, which is roughly what a loaded
 // host does to it.
 const JITTER = +process.env.JITTER || 0;
+// How a halt moves the clock under DETERMINISTIC. By default it skips straight to the next timer
+// deadline, as an icount emulator does; REAL_HALTS=1 lets it move by the host's real time instead,
+// which is how runs were made before 2026-10-25 and the only way to repeat one of them exactly.
+const REAL_HALTS = +process.env.REAL_HALTS || 0;
 
 // A clock the guest cannot tell from a real one, that depends on nothing outside the emulator.
 //
@@ -191,6 +195,9 @@ function virtual_ms()
     // Time has to keep moving across a halt; real time is what it moves by, since there is nothing
     // else running to measure.
     //
+    // That is only how REAL_HALTS=1 does it now; by default a halt skips to the next timer
+    // deadline instead, in the main loop hook, and this branch does nothing.
+    //
     // The cost of that, which is worth knowing before trusting a run: the idle stretches are part
     // of the clock, so a busy host does not merely slow a run down. It lengthens every halt in
     // clock terms, which moves where each timer interrupt lands in the instruction stream, which
@@ -198,7 +205,11 @@ function virtual_ms()
     // under load average 40 took visibly different paths through a windows boot. The summary at
     // the end reports how much of the clock came from halts for exactly this reason: when that
     // share is large the run is a different experiment from a quiet one, whatever it shows.
-    if(clock_cpu.in_hlt && clock_cpu.in_hlt[0])
+    if(!REAL_HALTS)
+    {
+        // Halts are accounted where they happen, in the main loop hook below.
+    }
+    else if(clock_cpu.in_hlt && clock_cpu.in_hlt[0])
     {
         const t = real_now();
         if(halted_since) halted_ms += t - halted_since;
@@ -511,6 +522,30 @@ process.on("unhandledRejection", exn => { throw exn; });
 let reboots = 0;
 
 emulator.add_listener("emulator-loaded", async () => {
+    // A halt that takes no real time. The main loop answers, when the guest halts, how long until
+    // the next timer is due; under a virtual clock that interval can simply be declared to have
+    // passed, and the loop told to go round again at once. Then nothing about a run depends on the
+    // host any more - not even the idle stretches, which used to be measured against real time and
+    // so moved every timer interrupt whenever the host was busy (see virtual_ms) - and an idle
+    // guest runs faster than real time rather than at it.
+    //
+    // Exact rather than an approximation because nothing but a timer can end a halt here: the disks
+    // answer synchronously, and the harness's own keypresses are scheduled on this clock too.
+    if(DETERMINISTIC && !REAL_HALTS)
+    {
+        const cpu = emulator.v86.cpu;
+        const main_loop = cpu.main_loop;
+        cpu.main_loop = () => {
+            const t = main_loop();
+            if(cpu.in_hlt[0] && t > 0 && clock_frozen_ms === null)
+            {
+                halted_ms += t;
+                return 0;
+            }
+            return t;
+        };
+    }
+
     if(RESTORE)
     {
         note("restoring " + RESTORE);
@@ -1073,7 +1108,7 @@ function finish() {
     {
         const share = 100 * halted_ms / clock_ms;
         note(`\n== clock: ${(clock_ms / 1000).toFixed(0)}s, of which ${(halted_ms / 1000).toFixed(0)}s (${share.toFixed(0)}%) came from halts`);
-        if(share > 50)
+        if(share > 50 && REAL_HALTS)
         {
             note("  More than half the clock is idle time measured against the host, so where the");
             note("  timer interrupts landed depended on how busy this machine was. Compare with a");
