@@ -195,6 +195,7 @@ const ATAPI_CMD_START_STOP_UNIT = 0x1B;               // see [CD-SCSI-2]
 const ATAPI_CMD_TEST_UNIT_READY = 0x00;               // see [MMC-2] 9.1.20
 const ATAPI_CMD_REPORT_KEY = 0xA4;                    // see [MMC-3] 5.26
 const ATAPI_CMD_READ_DISC_STRUCTURE = 0xAD;           // see [AASC] 4.14.3
+const ATAPI_CMD_GET_PERFORMANCE = 0xAC;               // see [MMC-3] 6.8
 
 // ATAPI command flags
 const ATAPI_CF_NONE = 0x00;         // no flags
@@ -226,6 +227,7 @@ const ATAPI_CMD =
     [ATAPI_CMD_TEST_UNIT_READY]:               {name: "TEST UNIT READY",               flags: ATAPI_CF_NEEDS_DISK},
     [ATAPI_CMD_REPORT_KEY]:                    {name: "REPORT KEY",                    flags: ATAPI_CF_NONE},
     [ATAPI_CMD_READ_DISC_STRUCTURE]:           {name: "READ DISC STRUCTURE",           flags: ATAPI_CF_NEEDS_DISK},
+    [ATAPI_CMD_GET_PERFORMANCE]:               {name: "GET PERFORMANCE",               flags: ATAPI_CF_NONE},
 };
 
 // ATAPI device signature
@@ -1784,6 +1786,49 @@ IDEInterface.prototype.atapi_handle = function()
                 break;
             }
             this.atapi_reply(structure, length);
+            break;
+
+        case ATAPI_CMD_GET_PERFORMANCE:
+            // What the drive can do, and how fast. A drive that names a dvd profile is asked this
+            // by windows' cdrom class driver as it starts, before it will read the disc, and an
+            // unknown command there kills a debug build outright - an install from the beginning
+            // died on it a few minutes in, which a run restored from later never got to see.
+            //
+            // Two of the types are answered. Type 0, performance, is one descriptor spanning the
+            // whole disc at one constant speed for reading, and none for writing, which this drive
+            // cannot do. Type 3, write speeds, has nothing to list. The allocation is counted in
+            // descriptors rather than bytes, so the list is cut to it here.
+            var type = this.data[10];
+            var max_descriptors = this.data[8] << 8 | this.data[9];
+            var wants_write = this.data[1] & 4;
+            dbg_log_extra = "type=" + h(type) + " data_type=" + h(this.data[1] & 0x1F) + " max=" + max_descriptors;
+            if(type !== 0 && type !== 3)
+            {
+                this.atapi_check_condition_response(ATAPI_SK_ILLEGAL_REQUEST, ATAPI_ASC_INV_FIELD_IN_CMD_PACKET);
+                break;
+            }
+            var descriptors = type === 0 && !wants_write && this.buffer ? 1 : 0;
+            var reply = new Uint8Array(8 + 16 * descriptors);
+            var reply_length = reply.length - 4;
+            reply[0] = reply_length >> 24 & 0xFF;
+            reply[1] = reply_length >> 16 & 0xFF;
+            reply[2] = reply_length >> 8 & 0xFF;
+            reply[3] = reply_length & 0xFF;
+            if(descriptors)
+            {
+                var last = this.sector_count - 1;
+                // 16x, in kilobytes a second, whatever the medium: 1x is 1385 for a dvd
+                var speed = 16 * (this.atapi_is_dvd() ? 1385 : 176);
+                // 8: start lba 0, 12: start performance, 16: end lba, 20: end performance
+                for(const [at, value] of [[12, speed], [16, last], [20, speed]])
+                {
+                    reply[at] = value >> 24 & 0xFF;
+                    reply[at + 1] = value >> 16 & 0xFF;
+                    reply[at + 2] = value >> 8 & 0xFF;
+                    reply[at + 3] = value & 0xFF;
+                }
+            }
+            this.atapi_reply(reply, 8 + 16 * Math.min(descriptors, max_descriptors));
             break;
 
         case ATAPI_CMD_PAUSE:
