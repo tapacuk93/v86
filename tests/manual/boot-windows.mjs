@@ -115,6 +115,8 @@ const JITTER = +process.env.JITTER || 0;
 // deadline, as an icount emulator does; REAL_HALTS=1 lets it move by the host's real time instead,
 // which is how runs were made before 2026-10-25 and the only way to repeat one of them exactly.
 const REAL_HALTS = +process.env.REAL_HALTS || 0;
+// The least a halt advances the clock by, in milliseconds; see the main loop hook.
+const HALT_MIN_MS = 0.1;
 
 // A clock the guest cannot tell from a real one, that depends on nothing outside the emulator.
 //
@@ -537,9 +539,14 @@ emulator.add_listener("emulator-loaded", async () => {
         const main_loop = cpu.main_loop;
         cpu.main_loop = () => {
             const t = main_loop();
-            if(cpu.in_hlt[0] && t > 0 && clock_frozen_ms === null)
+            if(cpu.in_hlt[0] && clock_frozen_ms === null)
             {
-                halted_ms += t;
+                // Never by nothing. A timer can answer that it is due now and still not wake the
+                // guest - its interrupt masked, or not deliverable yet - and a clock that only moves
+                // by what the timers ask for then never moves again: a whole install sat at 351s,
+                // halted with interrupts open, for half an hour. Real time would have moved on by
+                // the cost of a turn of the loop, so the clock moves by a stand-in for that.
+                halted_ms += Math.max(t, HALT_MIN_MS);
                 return 0;
             }
             return t;
