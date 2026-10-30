@@ -615,6 +615,8 @@ const reboot = cpu.reboot_internal.bind(cpu);
         // so this is the only moment the screen can be read.
         try { cpu.wm.exports["xdump_trace"] && cpu.wm.exports["xdump_trace"](); }
         catch(e) { note("  could not dump the trace: " + e); }
+        try { bugcheck_report(); }
+        catch(e) { note("  could not read the bugcheck: " + e); }
         try { screenshot(`reset-${reboots}`); }
         catch(e) { note("  could not capture the screen at reset: " + e); }
         return reboot();
@@ -707,6 +709,79 @@ function screenshot(tag)
     const path = OUT + "/screen-" + tag + ".png";
     fs.writeFileSync(path, png(width, height, rgba));
     note("  wrote " + path + " (" + width + "x" + height + ")");
+}
+
+// Guest memory as the guest's kernel sees it: a four level walk of the page tables in force,
+// read straight out of physical memory, so that nothing here can fault or fill the tlb. Answers
+// null for anything not mapped. Addresses are BigInts, since the interesting ones are kernel
+// addresses with the top bits set.
+function phys_of(va)
+{
+    const cpu = emulator.v86.cpu;
+    const mem = cpu.mem8;
+    const view = new DataView(mem.buffer, mem.byteOffset, mem.length);
+    const entry = at => at + 8n <= BigInt(mem.length) ? view.getBigUint64(Number(at), true) : 0n;
+    const ADDR = 0x000ffffffffff000n;
+    let table = BigInt(cpu.cr[3] >>> 0) & ADDR;
+    for(const [shift, can_be_large] of [[39n, false], [30n, true], [21n, true], [12n, false]])
+    {
+        const e = entry(table + ((va >> shift) & 0x1ffn) * 8n);
+        if(!(e & 1n)) return null;
+        if(can_be_large && (e & 0x80n))
+        {
+            const size = 1n << shift;
+            return (e & ADDR & ~(size - 1n)) | (va & (size - 1n));
+        }
+        table = e & ADDR;
+    }
+    return table | (va & 0xfffn);
+}
+
+function read_virt64(va)
+{
+    const pa = phys_of(va);
+    const mem = emulator.v86.cpu.mem8;
+    if(pa === null || pa + 8n > BigInt(mem.length)) return null;
+    return new DataView(mem.buffer, mem.byteOffset, mem.length).getBigUint64(Number(pa), true);
+}
+
+// The stop code and its four parameters, read back out of the guest when it resets.
+//
+// The screen names the code but never the parameters, and the parameters are what say which object
+// or which address. KeBugCheckEx captures the processor's registers into the current processor's
+// block before it does anything else, with the code in rcx and the first three parameters in rdx,
+// r8 and r9 just as they were passed; the fourth went on the stack. All of that is still sitting
+// in guest memory at the reset, minutes later, because nothing else writes there. The processor
+// block is found through the gs base, which in the kernel holds the KPCR; the KPCR names itself at
+// +0x18, which is how a wrong guess at the layout is told apart from a right one.
+function bugcheck_report()
+{
+    const cpu = emulator.v86.cpu;
+    const big = pair => BigInt(pair[0] >>> 0) | BigInt(pair[1] >>> 0) << 32n;
+    const hex = v => v === null ? "unmapped" : v.toString(16);
+    const kernel = v => v >> 47n === 0x1ffffn;
+    const kpcr = [big(cpu.gs_base), big(cpu.gs_base_kernel)].find(v => kernel(v) && read_virt64(v + 0x18n) === v);
+    if(kpcr === undefined)
+    {
+        note("  bugcheck: no KPCR at either gs base, so not a 64-bit windows kernel");
+        return;
+    }
+    // KPCR.Prcb at 0x180, KPRCB.ProcessorState at 0x40, its ContextFrame after the 0xf0 bytes of
+    // special registers; in that CONTEXT rcx is at 0x80, rdx 0x88, rsp 0x98, r8 0xb8, r9 0xc0, rip 0xf8.
+    const context = kpcr + 0x180n + 0x40n + 0xf0n;
+    const at = off => read_virt64(context + off);
+    const code = at(0x80n);
+    note(`  bugcheck: code ${hex(code)}, parameters ${hex(at(0x88n))} ${hex(at(0xb8n))} ${hex(at(0xc0n))}` +
+         ` (KPCR ${hex(kpcr)}, captured at rip ${hex(at(0xf8n))})`);
+    const rsp = at(0x98n);
+    if(rsp !== null)
+    {
+        // The fourth parameter is the fifth argument, on the caller's stack; where exactly depends
+        // on how far into KeBugCheckEx the capture was, so show the neighbourhood rather than guess.
+        const words = [];
+        for(let i = 0n; i < 12n; i++) words.push(hex(read_virt64(rsp + i * 8n)));
+        note(`  bugcheck: stack at the capture (${hex(rsp)}): ${words.join(" ")}`);
+    }
 }
 
 // instruction_counter is a u32 that wraps, so accumulate the deltas rather than reading it once.
