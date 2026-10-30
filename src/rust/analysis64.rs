@@ -21,6 +21,9 @@ pub enum Kind {
     Normal,
     /// jcc or jmp with a relative displacement, which the module turns into its own branches.
     Relative { offset: i32, condition: Option<u8> },
+    /// call rel32: a push of the return address, which is generated, then a relative jump the
+    /// module makes itself. Execution comes back to the next instruction.
+    Call { offset: i32 },
     /// Changes something the module was compiled against - the mode, the privilege level, the
     /// address space, whether interrupts are open - or goes somewhere computed at run time. It runs
     /// through the interpreter and the module exits straight after it. `returns` says whether
@@ -39,8 +42,17 @@ pub struct Decoded {
     /// 0x0F-escaped opcodes are 0x100 | second byte; 0x0F 0x38 and 0x0F 0x3A are 0x200 and 0x300
     /// with the third byte.
     pub opcode: u32,
-    /// The modrm byte, if the instruction has one.
+    /// The modrm byte, if the instruction has one, and the sib byte and displacement after it
+    /// (zero where there are none).
     pub modrm: Option<u8>,
+    pub sib: u8,
+    pub disp: i32,
+    /// The last immediate, sign extended from its encoded width - except a 64-bit one, which is
+    /// taken whole.
+    pub imm: i64,
+    /// An fs or gs override, as the segment number plus one, or 0. The other four are ignored in
+    /// 64-bit mode.
+    pub segment: u8,
 }
 
 const REX_W: u8 = 8;
@@ -65,6 +77,13 @@ pub fn analyze_step64(cpu: &mut CpuContext) -> Analysis {
             };
             analysis.no_next_instruction = condition.is_none();
         },
+        Kind::Call { offset } => {
+            analysis.ty = AnalysisType::Jump {
+                offset,
+                is_32: true,
+                condition: None,
+            };
+        },
         Kind::Exit { returns } => {
             analysis.ty = AnalysisType::BlockBoundary;
             analysis.absolute_jump = true;
@@ -81,6 +100,7 @@ pub fn analyze_step64(cpu: &mut CpuContext) -> Analysis {
 pub fn decode(cpu: &mut CpuContext) -> Decoded {
     let mut prefixes = 0u8;
     let mut rex = 0u8;
+    let mut segment = 0u8;
     let mut byte;
     loop {
         byte = cpu.read_imm8();
@@ -89,7 +109,9 @@ pub fn decode(cpu: &mut CpuContext) -> Decoded {
             0x67 => prefixes |= PREFIX_67,
             0xF2 => prefixes |= PREFIX_F2,
             0xF3 => prefixes |= PREFIX_F3,
-            0xF0 | 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 => {},
+            0xF0 | 0x26 | 0x2E | 0x36 | 0x3E => {},
+            0x64 => segment = crate::regs::FS as u8 + 1,
+            0x65 => segment = crate::regs::GS as u8 + 1,
             0x40..=0x4F => {
                 rex = byte;
                 byte = cpu.read_imm8();
@@ -98,7 +120,7 @@ pub fn decode(cpu: &mut CpuContext) -> Decoded {
                 if matches!(byte, 0x66 | 0x67 | 0xF2 | 0xF3 | 0xF0 | 0x26 | 0x2E | 0x36 | 0x3E
                     | 0x64 | 0x65 | 0x40..=0x4F)
                 {
-                    return unsupported(prefixes, rex, byte as u32);
+                    return unsupported(prefixes, rex, byte as u32, segment);
                 }
                 break;
             },
@@ -120,13 +142,19 @@ pub fn decode(cpu: &mut CpuContext) -> Decoded {
         rex,
         opcode: byte as u32,
         modrm: None,
+        sib: 0,
+        disp: 0,
+        imm: 0,
+        segment,
     };
 
     macro_rules! modrm {
         () => {{
             let m = cpu.read_imm8();
-            skip_modrm(cpu, m);
+            let (sib, disp) = skip_modrm(cpu, m);
             d.modrm = Some(m);
+            d.sib = sib;
+            d.disp = disp;
             m
         }};
     }
@@ -137,8 +165,8 @@ pub fn decode(cpu: &mut CpuContext) -> Decoded {
             0..=3 => {
                 modrm!();
             },
-            4 => skip(cpu, 1),
-            _ => skip(cpu, iz),
+            4 => d.imm = read_imm(cpu, 1),
+            _ => d.imm = read_imm(cpu, iz),
         },
         0x0F => return decode_0f(cpu, d, iz),
 
@@ -146,15 +174,15 @@ pub fn decode(cpu: &mut CpuContext) -> Decoded {
         0x63 => {
             modrm!();
         },
-        0x68 => skip(cpu, iz),
+        0x68 => d.imm = read_imm(cpu, iz),
         0x69 => {
             modrm!();
-            skip(cpu, iz);
+            d.imm = read_imm(cpu, iz);
         },
-        0x6A => skip(cpu, 1),
+        0x6A => d.imm = read_imm(cpu, 1),
         0x6B => {
             modrm!();
-            skip(cpu, 1);
+            d.imm = read_imm(cpu, 1);
         },
         // ins and outs: the port is a device, and a device can do anything
         0x6C..=0x6F => d.kind = Kind::Exit { returns: true },
@@ -175,11 +203,11 @@ pub fn decode(cpu: &mut CpuContext) -> Decoded {
 
         0x80 | 0x83 => {
             modrm!();
-            skip(cpu, 1);
+            d.imm = read_imm(cpu, 1);
         },
         0x81 => {
             modrm!();
-            skip(cpu, iz);
+            d.imm = read_imm(cpu, iz);
         },
         0x84..=0x8B | 0x8D => {
             modrm!();
@@ -202,40 +230,40 @@ pub fn decode(cpu: &mut CpuContext) -> Decoded {
         0x90..=0x99 | 0x9B | 0x9C | 0x9E | 0x9F => {},
         // popf can open interrupts
         0x9D => d.kind = Kind::Exit { returns: true },
-        0xA0..=0xA3 => skip(cpu, if asize32 { 4 } else { 8 }),
+        0xA0..=0xA3 => d.imm = read_imm(cpu, if asize32 { 4 } else { 8 }),
         0xA4..=0xA7 | 0xAA..=0xAF => {},
-        0xA8 => skip(cpu, 1),
-        0xA9 => skip(cpu, iz),
-        0xB0..=0xB7 => skip(cpu, 1),
-        0xB8..=0xBF => skip(cpu, if w { 8 } else if osize16 { 2 } else { 4 }),
+        0xA8 => d.imm = read_imm(cpu, 1),
+        0xA9 => d.imm = read_imm(cpu, iz),
+        0xB0..=0xB7 => d.imm = read_imm(cpu, 1),
+        0xB8..=0xBF => d.imm = read_imm(cpu, if w { 8 } else if osize16 { 2 } else { 4 }),
         0xC0 | 0xC1 => {
             modrm!();
-            skip(cpu, 1);
+            d.imm = read_imm(cpu, 1);
         },
         0xC2 => {
-            skip(cpu, 2);
+            d.imm = read_imm(cpu, 2);
             d.kind = Kind::Exit { returns: false };
         },
         0xC3 => d.kind = Kind::Exit { returns: false },
         0xC6 | 0xC7 => {
             let m = modrm!();
-            skip(cpu, if byte == 0xC6 { 1 } else { iz });
+            d.imm = read_imm(cpu, if byte == 0xC6 { 1 } else { iz });
             if m >> 3 & 7 != 0 {
                 // xabort and xbegin
                 d.kind = Kind::Unsupported;
             }
         },
-        0xC8 => skip(cpu, 3),
+        0xC8 => d.imm = read_imm(cpu, 3),
         0xC9 => {},
         0xCA => {
-            skip(cpu, 2);
+            d.imm = read_imm(cpu, 2);
             d.kind = Kind::Exit { returns: false };
         },
         0xCB => d.kind = Kind::Exit { returns: false },
         // int3 and int n return to the next instruction; iret goes wherever its frame says
         0xCC => d.kind = Kind::Exit { returns: true },
         0xCD => {
-            skip(cpu, 1);
+            d.imm = read_imm(cpu, 1);
             d.kind = Kind::Exit { returns: true };
         },
         0xCF => d.kind = Kind::Exit { returns: false },
@@ -249,16 +277,16 @@ pub fn decode(cpu: &mut CpuContext) -> Decoded {
         // loop, loopz, loopnz and jrcxz: relative but counted on rcx, so for now they take the
         // interpreter's word for where they went
         0xE0..=0xE3 => {
-            skip(cpu, 1);
+            d.imm = read_imm(cpu, 1);
             d.kind = Kind::Exit { returns: true };
         },
         0xE4..=0xE7 => {
-            skip(cpu, 1);
+            d.imm = read_imm(cpu, 1);
             d.kind = Kind::Exit { returns: true };
         },
         0xE8 => {
-            skip(cpu, 4);
-            d.kind = Kind::Exit { returns: true };
+            let offset = cpu.read_imm32() as i32;
+            d.kind = if osize16 { Kind::Unsupported } else { Kind::Call { offset } };
         },
         0xE9 => {
             let offset = cpu.read_imm32() as i32;
@@ -291,7 +319,7 @@ pub fn decode(cpu: &mut CpuContext) -> Decoded {
         0xF6 | 0xF7 => {
             let m = modrm!();
             if m >> 3 & 7 < 2 {
-                skip(cpu, if byte == 0xF6 { 1 } else { iz });
+                d.imm = read_imm(cpu, if byte == 0xF6 { 1 } else { iz });
             }
         },
         0xF8 | 0xF9 | 0xFC | 0xFD => {},
@@ -329,8 +357,10 @@ fn decode_0f(cpu: &mut CpuContext, mut d: Decoded, iz: u32) -> Decoded {
     macro_rules! modrm {
         () => {{
             let m = cpu.read_imm8();
-            skip_modrm(cpu, m);
+            let (sib, disp) = skip_modrm(cpu, m);
             d.modrm = Some(m);
+            d.sib = sib;
+            d.disp = disp;
             m
         }};
     }
@@ -367,14 +397,14 @@ fn decode_0f(cpu: &mut CpuContext, mut d: Decoded, iz: u32) -> Decoded {
             let third = cpu.read_imm8();
             d.opcode = 0x300 | third as u32;
             modrm!();
-            skip(cpu, 1);
+            d.imm = read_imm(cpu, 1);
         },
         0x40..=0x6F => {
             modrm!();
         },
         0x70..=0x73 => {
             modrm!();
-            skip(cpu, 1);
+            d.imm = read_imm(cpu, 1);
         },
         0x74..=0x76 => {
             modrm!();
@@ -407,7 +437,7 @@ fn decode_0f(cpu: &mut CpuContext, mut d: Decoded, iz: u32) -> Decoded {
         },
         0xA4 | 0xAC => {
             modrm!();
-            skip(cpu, 1);
+            d.imm = read_imm(cpu, 1);
         },
         0xAE => {
             modrm!();
@@ -422,7 +452,7 @@ fn decode_0f(cpu: &mut CpuContext, mut d: Decoded, iz: u32) -> Decoded {
         },
         0xBA | 0xC2 | 0xC4 | 0xC5 | 0xC6 => {
             modrm!();
-            skip(cpu, 1);
+            d.imm = read_imm(cpu, 1);
         },
         0xC8..=0xCF => {},
         0xD0..=0xFE => {
@@ -433,13 +463,22 @@ fn decode_0f(cpu: &mut CpuContext, mut d: Decoded, iz: u32) -> Decoded {
     d
 }
 
-fn unsupported(prefixes: u8, rex: u8, opcode: u32) -> Decoded {
+impl Decoded {
+    /// Nothing decoded, for generating code that needs no operands
+    pub fn empty() -> Decoded { unsupported(0, 0, 0, 0) }
+}
+
+fn unsupported(prefixes: u8, rex: u8, opcode: u32, segment: u8) -> Decoded {
     Decoded {
         kind: Kind::Unsupported,
         prefixes,
         rex,
         opcode,
         modrm: None,
+        sib: 0,
+        disp: 0,
+        imm: 0,
+        segment,
     }
 }
 
@@ -448,27 +487,50 @@ fn skip(cpu: &mut CpuContext, n: u32) {
     cpu.eip += n;
 }
 
+/// Read an immediate of n bytes, sign extended
+fn read_imm(cpu: &mut CpuContext, n: u32) -> i64 {
+    match n {
+        1 => cpu.read_imm8s() as i64,
+        2 => cpu.read_imm16() as i16 as i64,
+        3 => {
+            // enter: a word and a byte, of which only the word is ever wanted
+            let v = cpu.read_imm16() as i64;
+            cpu.read_imm8();
+            v
+        },
+        4 => cpu.read_imm32() as i32 as i64,
+        _ => {
+            dbg_assert!(n == 8);
+            let low = cpu.read_imm32() as u32 as i64;
+            low | (cpu.read_imm32() as i64) << 32
+        },
+    }
+}
+
 /// Step over the sib byte and displacement that follow a modrm byte. 64-bit addressing has no
 /// 16-bit form: 0x67 selects 32-bit addresses, which are encoded exactly like 64-bit ones.
-fn skip_modrm(cpu: &mut CpuContext, modrm: u8) {
+fn skip_modrm(cpu: &mut CpuContext, modrm: u8) -> (u8, i32) {
     let md = modrm >> 6;
     let rm = modrm & 7;
     if md == 3 {
-        return;
+        return (0, 0);
     }
+    let mut sib = 0;
+    let mut disp = 0;
     if rm == 4 {
-        let sib = cpu.read_imm8();
+        sib = cpu.read_imm8();
         if md == 0 && sib & 7 == 5 {
-            skip(cpu, 4);
+            disp = cpu.read_imm32() as i32;
         }
     }
     else if md == 0 && rm == 5 {
         // rip-relative
-        skip(cpu, 4);
+        disp = cpu.read_imm32() as i32;
     }
     match md {
-        1 => skip(cpu, 1),
-        2 => skip(cpu, 4),
+        1 => disp = cpu.read_imm8s() as i32,
+        2 => disp = cpu.read_imm32() as i32,
         _ => {},
     }
+    (sib, disp)
 }

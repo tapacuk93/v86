@@ -1,0 +1,6 @@
+; What long-mode-jit-fault.asm leaves behind.
+r12 = a                    ; ten faults, one after each of the ten unmaps, the last ones taken from
+                           ; compiled code
+r14 = 8140001e80           ; the last fault's address: the second page, at the slot for
+                           ; iteration 2000 (2000 & 0x1ff = 0x1d0, eight bytes each)
+r15 = 0                    ; and the loop ran to the end

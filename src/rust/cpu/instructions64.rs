@@ -357,6 +357,10 @@ unsafe fn test_condition(condition: i32) -> bool {
 #[no_mangle]
 pub unsafe fn jit_test_condition64(condition: i32) -> i32 { test_condition(condition) as i32 }
 
+/// The carry flag, for compiled inc and dec, which keep it
+#[no_mangle]
+pub unsafe fn jit64_getcf() -> i32 { getcf() as i32 }
+
 /// Narrow a result to its operand width, sign extended, so the flags are read at the right bit
 fn narrow(value: i64, byte_op: bool, osize: i32) -> i64 {
     if byte_op {

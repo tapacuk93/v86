@@ -4060,6 +4060,50 @@ pub unsafe fn jit_interpret64(start_low: i32, end_low: i32) -> i32 {
         || jit::code_writes() != code_writes) as i32
 }
 
+/// The slow path of a memory access in compiled 64-bit code (see jit64.rs), when the inline tlb
+/// lookup missed or found something it does not handle.
+///
+/// `packed` holds, from the bottom: whether it is a write, the size in bytes (4 bits), and the low
+/// twelve bits of where the instruction starts and where it ends. Answers the host address of the
+/// first byte when the access is to ordinary memory within one page, and for a write, a page with
+/// no compiled code; the tlb now holds the page, so the next access takes the fast path. Answers 0
+/// otherwise, and the module must exit: either the access faulted and the fault has been delivered,
+/// or it is something compiled code does not do itself - io, a page crossing, a write to code - and
+/// the interpreter has run the whole instruction. Compiled code changes nothing before its last
+/// address is translated, so the interpreter finds the instruction not yet begun.
+#[no_mangle]
+pub unsafe fn jit64_translate_slow(addr: i64, packed: i32) -> i32 {
+    let for_write = packed & 1 != 0;
+    let bytes = packed >> 1 & 0xF;
+    let start_low = packed >> 5 & 0xFFF;
+    let end_low = packed >> 17 & 0xFFF;
+    let page = *instruction_pointer & !0xFFF;
+    // where a fault returns to
+    *previous_ip = page | start_low as i64;
+    *instruction_pointer = *previous_ip;
+    #[cfg(debug_assertions)]
+    {
+        in_jit = false;
+    }
+    let translated =
+        if for_write { translate_address_write64(addr) } else { translate_address_read64(addr) };
+    #[cfg(debug_assertions)]
+    {
+        in_jit = true;
+    }
+    let phys = match translated {
+        Ok(phys) => phys,
+        Err(()) => return 0,
+    };
+    let crosses = (addr & 0xFFF) + bytes as i64 > 0x1000;
+    let has_code = tlb_entry_of(addr) & TLB_HAS_CODE != 0;
+    if !crosses && !memory::in_mapped_range(phys) && !(for_write && has_code) {
+        return (memory::mem8 as u32 + phys) as i32;
+    }
+    jit_interpret64(start_low, end_low);
+    0
+}
+
 pub unsafe fn run_instruction0f_16(opcode: i32) { gen::interpreter0f::run(opcode as u32) }
 pub unsafe fn run_instruction0f_32(opcode: i32) { gen::interpreter0f::run(opcode as u32 | 0x100) }
 
