@@ -353,6 +353,10 @@ unsafe fn test_condition(condition: i32) -> bool {
     result != (0 != condition & 1)
 }
 
+/// test_condition for compiled 64-bit code, which branches on it
+#[no_mangle]
+pub unsafe fn jit_test_condition64(condition: i32) -> i32 { test_condition(condition) as i32 }
+
 /// Narrow a result to its operand width, sign extended, so the flags are read at the right bit
 fn narrow(value: i64, byte_op: bool, osize: i32) -> i64 {
     if byte_op {

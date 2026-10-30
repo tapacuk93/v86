@@ -186,24 +186,20 @@
               (get_local $l12))
             (i64.store
               (i32.const 280)
-              (i64.extend_u/i32
-                (i32.or
-                  (i32.and
-                    (i32.wrap/i64
-                      (i64.load
-                        (i32.const 272)))
-                    (i32.const -4096))
-                  (i32.const 6))))
+              (i64.or
+                (i64.and
+                  (i64.load
+                    (i32.const 272))
+                  (i64.const -4096))
+                (i64.const 6)))
             (i64.store
               (i32.const 272)
-              (i64.extend_u/i32
-                (i32.or
-                  (i32.and
-                    (i32.wrap/i64
-                      (i64.load
-                        (i32.const 272)))
-                    (i32.const -4096))
-                  (i32.const 7))))
+              (i64.or
+                (i64.and
+                  (i64.load
+                    (i32.const 272))
+                  (i64.const -4096))
+                (i64.const 7)))
             (i32.store
               (i32.const 128)
               (get_local $l0))

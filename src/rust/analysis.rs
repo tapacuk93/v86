@@ -15,6 +15,9 @@ pub enum AnalysisType {
         is_32: bool,
         condition: Option<u8>,
     },
+    /// Only from the 64-bit analyzer: an instruction the jit leaves to the interpreter. The block
+    /// ends before it.
+    Unsupported,
 }
 
 pub struct Analysis {

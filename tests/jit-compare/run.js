@@ -46,8 +46,15 @@ function run(use_jit) {
             cpu.set_instruction_pointer32(START);
             cpu.update_state_flags();
 
-            const execute = () => {
-                for(let i = 0; i < 200 && !cpu.in_hlt[0]; i++) cpu.main_loop();
+            const execute = async () => {
+                // Compiling is asynchronous: a module asked for part way through only arrives
+                // once the event loop has had a turn, so yield between slices or code that gets
+                // hot during the run - which is how the long mode loop fixtures reach the jit -
+                // would never be installed.
+                for(let i = 0; i < 200 && !cpu.in_hlt[0]; i++) {
+                    cpu.main_loop();
+                    await new Promise(resolve => setImmediate(resolve));
+                }
                 const out = [];
                 for(let i = 0; i < 16 * 4; i++) out.push(xmm[i] >>> 0);
                 // the general purpose registers, 16 of them, 64 bits each

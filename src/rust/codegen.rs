@@ -20,11 +20,12 @@ pub fn gen_add_cs_offset(ctx: &mut JitContext) {
     }
 }
 
-/// The instruction pointer, narrowed to the 32 bits generated code works in.
+/// The instruction pointer, narrowed to the 32 bits that 16- and 32-bit generated code works in.
 ///
-/// It is stored 64 bits wide for the sake of 64-bit code, which the jit never compiles: a
-/// compiled block only runs with the state flags it was built for, and those carry is_64. So
-/// everything here is below 4 GiB and the high half is only ever zero.
+/// It is stored 64 bits wide for the sake of 64-bit code. A compiled block only runs with the state
+/// flags it was built for, and those carry is_64, so outside 64-bit code everything is below 4 GiB
+/// and the high half is only ever zero. 64-bit code must not use this; the helpers below that
+/// keep the page and replace the low bits work on all 64 and serve both.
 pub fn gen_get_eip(builder: &mut WasmBuilder) {
     builder.load_fixed_i64(global_pointers::instruction_pointer as u32);
     builder.wrap_i64_to_i32();
@@ -43,14 +44,18 @@ pub fn gen_set_eip_at(builder: &mut WasmBuilder, byte_offset: u32) {
 pub fn gen_set_eip(builder: &mut WasmBuilder) { gen_set_eip_at(builder, 0) }
 
 pub fn gen_set_eip_to_after_current_instruction(ctx: &mut JitContext) {
-    ctx.builder
-        .const_i32(global_pointers::instruction_pointer as i32);
-    gen_get_eip(ctx.builder);
-    ctx.builder.const_i32(!0xFFF);
-    ctx.builder.and_i32();
-    ctx.builder.const_i32(ctx.cpu.eip as i32 & 0xFFF);
-    ctx.builder.or_i32();
-    gen_set_eip(ctx.builder);
+    gen_set_eip_low_bits(ctx.builder, ctx.cpu.eip as i32 & 0xFFF);
+}
+
+/// Push `*ip & ~0xFFF | low_bits`, all 64 bits of it. Above 4 GiB the page has bits the 32-bit
+/// form would drop; below, the high half is zero either way.
+fn gen_ip_with_low_bits(builder: &mut WasmBuilder, ip: *mut i64, low_bits: i32) {
+    dbg_assert!(low_bits & !0xFFF == 0);
+    builder.load_fixed_i64(ip as u32);
+    builder.const_i64(!0xFFF);
+    builder.and_i64();
+    builder.const_i64(low_bits as i64);
+    builder.or_i64();
 }
 
 pub fn gen_set_previous_eip_offset_from_eip_with_low_bits(
@@ -58,42 +63,46 @@ pub fn gen_set_previous_eip_offset_from_eip_with_low_bits(
     low_bits: i32,
 ) {
     // previous_ip = instruction_pointer & ~0xFFF | low_bits;
-    dbg_assert!(low_bits & !0xFFF == 0);
     builder.const_i32(global_pointers::previous_ip as i32);
-    gen_get_eip(builder);
-    builder.const_i32(!0xFFF);
-    builder.and_i32();
-    builder.const_i32(low_bits);
-    builder.or_i32();
-    gen_set_eip(builder);
+    gen_ip_with_low_bits(builder, global_pointers::instruction_pointer, low_bits);
+    builder.store_aligned_i64(0);
 }
 
 pub fn gen_set_eip_low_bits(builder: &mut WasmBuilder, low_bits: i32) {
     // instruction_pointer = instruction_pointer & ~0xFFF | low_bits;
-    dbg_assert!(low_bits & !0xFFF == 0);
     builder.const_i32(global_pointers::instruction_pointer as i32);
-    gen_get_eip(builder);
-    builder.const_i32(!0xFFF);
-    builder.and_i32();
-    builder.const_i32(low_bits);
-    builder.or_i32();
-    gen_set_eip(builder);
+    gen_ip_with_low_bits(builder, global_pointers::instruction_pointer, low_bits);
+    builder.store_aligned_i64(0);
 }
 
-pub fn gen_set_eip_low_bits_and_jump_rel32(builder: &mut WasmBuilder, low_bits: i32, n: i32) {
-    // instruction_pointer = (instruction_pointer & ~0xFFF | low_bits) + n;
-    dbg_assert!(low_bits & !0xFFF == 0);
-    builder.const_i32(global_pointers::instruction_pointer as i32);
-    gen_get_eip(builder);
-    builder.const_i32(!0xFFF);
-    builder.and_i32();
-    builder.const_i32(low_bits);
-    builder.or_i32();
-    if n != 0 {
+/// Add a jump's displacement to a 64-bit instruction pointer on the stack, or to the low 32 bits
+/// of one that must wrap there. 64-bit code sign extends the displacement and does not wrap.
+fn gen_add_jump_offset(builder: &mut WasmBuilder, n: i32, is_64: bool) {
+    if is_64 {
+        builder.const_i64(n as i64);
+        builder.add_i64();
+    }
+    else {
+        builder.wrap_i64_to_i32();
         builder.const_i32(n);
         builder.add_i32();
+        builder.extend_unsigned_i32_to_i64();
     }
-    gen_set_eip(builder);
+}
+
+pub fn gen_set_eip_low_bits_and_jump_rel32(
+    builder: &mut WasmBuilder,
+    low_bits: i32,
+    n: i32,
+    is_64: bool,
+) {
+    // instruction_pointer = (instruction_pointer & ~0xFFF | low_bits) + n;
+    builder.const_i32(global_pointers::instruction_pointer as i32);
+    gen_ip_with_low_bits(builder, global_pointers::instruction_pointer, low_bits);
+    if n != 0 {
+        gen_add_jump_offset(builder, n, is_64);
+    }
+    builder.store_aligned_i64(0);
 }
 
 pub fn gen_page_switch_check(
@@ -2598,6 +2607,14 @@ pub fn gen_condition_fn_negated(ctx: &mut JitContext, condition: u8) {
 }
 
 pub fn gen_condition_fn(ctx: &mut JitContext, condition: u8) {
+    if ctx.cpu.state_flags.is_64() {
+        // 64-bit arithmetic keeps its lazy flags in last_op1_64 and last_result_64, which the
+        // inline tests below know nothing about, so ask the interpreter's own
+        dbg_assert!(condition & 0xF0 == 0x00 || condition & 0xF0 == 0x70 || condition & 0xF0 == 0x80);
+        ctx.builder.const_i32(condition as i32 & 0xF);
+        ctx.builder.call_fn1_ret("jit_test_condition64");
+        return;
+    }
     if condition & 0xF0 == 0x00 || condition & 0xF0 == 0x70 || condition & 0xF0 == 0x80 {
         match condition & 0xF {
             0x0 => {
@@ -2677,6 +2694,10 @@ pub fn gen_condition_fn(ctx: &mut JitContext, condition: u8) {
 }
 
 pub fn gen_move_registers_from_locals_to_memory(ctx: &mut JitContext) {
+    // 64-bit modules keep no registers in locals
+    if ctx.register_locals.is_empty() {
+        return;
+    }
     if cfg!(feature = "profiler") {
         let instruction = memory::read32s(ctx.start_of_current_instruction) as u32;
         opstats::gen_opstat_unguarded_register(ctx.builder, instruction);
@@ -2690,6 +2711,9 @@ pub fn gen_move_registers_from_locals_to_memory(ctx: &mut JitContext) {
     }
 }
 pub fn gen_move_registers_from_memory_to_locals(ctx: &mut JitContext) {
+    if ctx.register_locals.is_empty() {
+        return;
+    }
     if cfg!(feature = "profiler") {
         let instruction = memory::read32s(ctx.start_of_current_instruction) as u32;
         opstats::gen_opstat_unguarded_register(ctx.builder, instruction);

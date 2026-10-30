@@ -424,9 +424,21 @@ pub static mut tlb_data: [i32; TLB_SLOTS] = [0; TLB_SLOTS];
 /// The page number each high slot currently holds, meaningful only where `tlb_data` says valid.
 pub static mut tlb_high_tags: [i64; TLB_HIGH_SLOTS] = [0; TLB_HIGH_SLOTS];
 
-/// Compiled code, per virtual page. Only the low half has any, since the jit does not compile
-/// 64-bit code and so never sees an address that lands in a high slot.
-pub static mut tlb_code: [Option<ptr::NonNull<Code>>; TLB_LOW_SLOTS] = [None; TLB_LOW_SLOTS];
+/// Compiled code, per tlb slot. A low slot is a virtual page; a high slot is whichever page its tag
+/// says it holds, and its code is replaced whenever the slot is (see `tlb_code_of`).
+pub static mut tlb_code: [Option<ptr::NonNull<Code>>; TLB_SLOTS] = [None; TLB_SLOTS];
+
+/// The compiled code for the page an address is in, if the slot it uses still holds that page.
+#[inline(always)]
+pub unsafe fn tlb_code_of(address: i64) -> Option<ptr::NonNull<Code>> {
+    let slot = tlb_slot(address);
+    if slot >= TLB_LOW_SLOTS
+        && tlb_high_tags[slot - TLB_LOW_SLOTS] != ((address as u64) >> 12) as i64
+    {
+        return None;
+    }
+    tlb_code[slot]
+}
 
 /// Which slot of `tlb_data` an address uses.
 ///
@@ -2459,6 +2471,9 @@ pub unsafe fn writable_or_pagefault_cpl(other_cpl: u8, addr: i32, size: i32) -> 
 pub fn translate_address_read_no_side_effects(address: i32) -> OrPageFault<u32> {
     unsafe { translate_address(address, false, *cpl == 3, false, false, false) }
 }
+pub fn translate_address_read_no_side_effects64(address: i64) -> OrPageFault<u32> {
+    unsafe { translate_address64(address, false, *cpl == 3, false, false, false) }
+}
 pub fn translate_address_read(address: i32) -> OrPageFault<u32> {
     unsafe { translate_address(address, false, *cpl == 3, false, false, true) }
 }
@@ -2989,10 +3004,9 @@ pub unsafe fn do_page_walk(
         if slot as usize >= TLB_LOW_SLOTS {
             tlb_high_tags[slot as usize - TLB_LOW_SLOTS] = ((addr as u64) >> 12) as i64;
         }
-        else {
-            // compiled code is tracked per virtual page, and only the low half has any
-            jit::update_tlb_code(Page::page_of(addr as u32), Page::page_of(high));
-        }
+        // compiled code is tracked per slot, so a high slot that now holds a different page
+        // drops whatever code it had for the old one here
+        jit::update_tlb_code(slot as u32, Page::page_of(high));
     }
 
     Ok(if DEBUG {
@@ -3003,15 +3017,13 @@ pub unsafe fn do_page_walk(
     })
 }
 
-/// Drop whatever one slot holds. A high slot has a tag to invalidate and never has compiled code
-/// against it; a low slot is the other way round.
+/// Drop whatever one slot holds: the entry, the compiled code against it, and for a high slot the
+/// tag saying which page that was.
 pub unsafe fn clear_tlb_slot(slot: i32) {
     if slot as usize >= TLB_LOW_SLOTS {
         tlb_high_tags[slot as usize - TLB_LOW_SLOTS] = 0;
     }
-    else {
-        clear_tlb_code(slot);
-    }
+    clear_tlb_code(slot);
     tlb_data[slot as usize] = 0;
 }
 
@@ -3195,7 +3207,7 @@ pub unsafe fn trigger_pagefault(
 /// The low 20 bits of the virtual page a slot currently holds, which is what its entry was xored
 /// with. For the low half that is the slot itself; for the high half only the tag knows, since
 /// many pages fold onto each slot.
-fn tlb_slot_vpn_low(slot: i32) -> u32 {
+pub fn tlb_slot_vpn_low(slot: i32) -> u32 {
     if (slot as usize) < TLB_LOW_SLOTS {
         slot as u32
     }
@@ -3218,7 +3230,7 @@ pub fn tlb_set_has_code(physical_page: Page, has_code: bool) {
                     tlb_data[slot as usize] =
                         if has_code { entry | TLB_HAS_CODE } else { entry & !TLB_HAS_CODE }
                 }
-                if !has_code && (slot as usize) < TLB_LOW_SLOTS {
+                if !has_code {
                     clear_tlb_code(slot);
                 }
             }
@@ -3951,7 +3963,6 @@ pub unsafe fn run_instruction(opcode: i32) {
 /// address size is 64, and rex.w selects a 64-bit operand size. The instruction implementations
 /// for that don't exist yet, so consume any rex prefix and report exactly what would be needed,
 /// which is more use than decoding 64-bit code as if it were 32-bit and running the wrong thing.
-#[cold]
 unsafe fn run_instruction_64(mut opcode: i32) {
     *rex = 0;
     // Prefixes may appear in any order, but rex must be the last one before the opcode
@@ -4017,6 +4028,38 @@ unsafe fn run_instruction_64(mut opcode: i32) {
     *rex = 0;
     trigger_ud();
 }
+/// One 64-bit instruction, interpreted on behalf of compiled code that has no generator for it.
+///
+/// The arguments are the low twelve bits of where the instruction starts and where the analysis
+/// says it ends; the page is the one the module is running in, which the instruction pointer
+/// already names. Answers 0 when execution carried on at `end_low` and nothing happened that the
+/// module was compiled against, and 1 when the module must exit: a fault was delivered (the
+/// interpreter has already done that, instruction pointer and all), the instruction went
+/// somewhere else, or it wrote to a page that holds compiled code.
+#[no_mangle]
+pub unsafe fn jit_interpret64(start_low: i32, end_low: i32) -> i32 {
+    let page = *instruction_pointer & !0xFFF;
+    let start = page | start_low as i64;
+    *previous_ip = start;
+    *instruction_pointer = start;
+    let code_writes = jit::code_writes();
+    #[cfg(debug_assertions)]
+    {
+        in_jit = false;
+    }
+    let opcode = read_imm8();
+    if let Ok(opcode) = opcode {
+        run_instruction_64(opcode);
+    }
+    #[cfg(debug_assertions)]
+    {
+        in_jit = true;
+    }
+    (opcode.is_err()
+        || *instruction_pointer != page | end_low as i64
+        || jit::code_writes() != code_writes) as i32
+}
+
 pub unsafe fn run_instruction0f_16(opcode: i32) { gen::interpreter0f::run(opcode as u32) }
 pub unsafe fn run_instruction0f_32(opcode: i32) { gen::interpreter0f::run(opcode as u32 | 0x100) }
 
@@ -4026,7 +4069,7 @@ pub unsafe fn cycle_internal() {
     let initial_eip = *instruction_pointer;
     let initial_state_flags = *state_flags;
 
-    match tlb_code[(initial_eip as u32 >> 12) as usize] {
+    match tlb_code_of(initial_eip) {
         None => {},
         Some(c) => {
             let c = c.as_ref();
@@ -4134,7 +4177,7 @@ pub unsafe fn cycle_internal() {
         *previous_ip = initial_eip;
         let phys_addr = return_on_pagefault!(get_phys_eip());
 
-        match tlb_code[(initial_eip as u32 >> 12) as usize] {
+        match tlb_code_of(initial_eip) {
             None => {},
             Some(c) => {
                 let c = c.as_ref();
@@ -4158,19 +4201,9 @@ pub unsafe fn cycle_internal() {
         let initial_instruction_counter = *instruction_counter;
         jit_run_interpreted(phys_addr);
 
-        // The jit only knows how to generate 32-bit code. is_64 is part of the cached state
-        // flags, so compiled code can never be reached from the wrong mode, but compiling it in
-        // the first place would just waste the effort and produce a module nothing can enter.
         let compile_start = profiler::time_now();
-        if config::ENABLE_LONG_MODE && *is_64 {
-            profiler::stat_increment_by(
-                stat::RUN_INTERPRETED_STEPS,
-                (*instruction_counter - initial_instruction_counter) as u64,
-            );
-            return;
-        }
         jit::jit_increase_hotness_and_maybe_compile(
-            initial_eip as i32,
+            initial_eip,
             phys_addr,
             get_seg_cs() as u32,
             initial_state_flags,

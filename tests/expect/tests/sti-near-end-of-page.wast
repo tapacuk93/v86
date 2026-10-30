@@ -68,13 +68,13 @@
               (i32.const 272)
               (i64.extend_u/i32
                 (i32.add
-                  (i32.or
-                    (i32.and
-                      (i32.wrap/i64
+                  (i32.wrap/i64
+                    (i64.or
+                      (i64.and
                         (i64.load
-                          (i32.const 272)))
-                      (i32.const -4096))
-                    (i32.const 5))
+                          (i32.const 272))
+                        (i64.const -4096))
+                      (i64.const 5)))
                   (i32.const 4074))))
             (br $B0))
           (unreachable)))

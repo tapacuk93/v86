@@ -6,6 +6,7 @@ use std::ptr::NonNull;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::analysis;
+use crate::analysis64;
 use crate::analysis::AnalysisType;
 use crate::codegen;
 use crate::control_flow;
@@ -14,9 +15,11 @@ use crate::cpu::cpu;
 use crate::cpu::global_pointers;
 use crate::cpu::memory;
 use crate::cpu_context::CpuContext;
+use crate::jit64;
 use crate::jit_instructions;
 use crate::opstats;
 use crate::page::Page;
+use crate::paging::OrPageFault;
 use crate::profiler;
 use crate::profiler::stat;
 use crate::state_flags::CachedStateFlags;
@@ -191,16 +194,11 @@ fn check_jit_state_invariants(ctx: &mut JitState) {
 
     for i in 0..unsafe { cpu::valid_tlb_entries_count } {
         let page = unsafe { cpu::valid_tlb_entries[i as usize] };
-        // tlb_code covers only the low slots. In 64-bit mode the jit compiles nothing, so a
-        // page in the high half never has code of its own, and its slot index - which is a
-        // fold of the page number rather than the page itself - does not index tlb_code.
-        if page as usize >= cpu::TLB_LOW_SLOTS {
-            continue;
-        }
         let entry = unsafe { cpu::tlb_data[page as usize] };
         if 0 != entry {
             let tlb_physical_page = Page::of_u32(
-                (entry as u32 >> 12 ^ page as u32) - (unsafe { memory::mem8 } as u32 >> 12),
+                (entry as u32 >> 12 ^ cpu::tlb_slot_vpn_low(page))
+                    - (unsafe { memory::mem8 } as u32 >> 12),
             );
             let w = match unsafe { cpu::tlb_code[page as usize] } {
                 None => None,
@@ -436,9 +434,31 @@ fn jit_find_basic_blocks(
     ctx: &mut JitState,
     entry_points: HashSet<i32>,
     cpu: CpuContext,
+    phys_entry_page: Page,
 ) -> Vec<BasicBlock> {
+    // 64-bit modules are confined to the page they start in, and the virtual addresses here are
+    // only the low 32 bits of the real ones. That is enough: a jump whose target agrees with the
+    // entry page in those bits is a jump within it, since a rel32 cannot reach four gigabytes
+    // away, and anything in the page is found without a page walk.
+    let is_64 = cpu.state_flags.is_64();
+    let virt_entry_page = Page::page_of(*entry_points.iter().next().unwrap() as u32);
+    let translate = |virt: i32| -> OrPageFault<u32> {
+        if is_64 {
+            if Page::page_of(virt as u32) == virt_entry_page {
+                Ok(phys_entry_page.to_address() | virt as u32 & 0xFFF)
+            }
+            else {
+                Err(())
+            }
+        }
+        else {
+            cpu::translate_address_read_no_side_effects(virt)
+        }
+    };
+
     fn follow_jump(
         virt_target: i32,
+        translate: &dyn Fn(i32) -> OrPageFault<u32>,
         ctx: &mut JitState,
         pages: &mut HashSet<Page>,
         page_blacklist: &mut HashSet<Page>,
@@ -449,7 +469,7 @@ fn jit_find_basic_blocks(
         if is_near_end_of_page(virt_target as u32) {
             return None;
         }
-        let phys_target = match cpu::translate_address_read_no_side_effects(virt_target) {
+        let phys_target = match translate(virt_target) {
             Err(()) => {
                 dbg_log!("Not analysing {:x} (page not mapped)", virt_target);
                 return None;
@@ -519,11 +539,12 @@ fn jit_find_basic_blocks(
     let mut page_blacklist = HashSet::new();
 
     // 16-bit doesn't work correctly, most likely due to instruction pointer wrap-around
-    let max_pages = if cpu.state_flags.is_32() { unsafe { MAX_PAGES } } else { 1 };
+    let max_pages = if cpu.state_flags.is_32() && !is_64 { unsafe { MAX_PAGES } } else { 1 };
 
     for virt_addr in entry_points {
         let ok = follow_jump(
             virt_addr,
+            &translate,
             ctx,
             &mut pages,
             &mut page_blacklist,
@@ -536,7 +557,7 @@ fn jit_find_basic_blocks(
     }
 
     while let Some(to_visit) = to_visit_stack.pop() {
-        let phys_addr = match cpu::translate_address_read_no_side_effects(to_visit) {
+        let phys_addr = match translate(to_visit) {
             Err(()) => {
                 dbg_log!("Not analysing {:x} (page not mapped)", to_visit);
                 continue;
@@ -570,7 +591,17 @@ fn jit_find_basic_blocks(
                 eip: current_address,
                 ..cpu
             };
-            let analysis = analysis::analyze_step(&mut cpu);
+            let analysis = if is_64 {
+                analysis64::analyze_step64(&mut cpu)
+            }
+            else {
+                analysis::analyze_step(&mut cpu)
+            };
+            if analysis.ty == AnalysisType::Unsupported {
+                // left to the interpreter: the block ends before it, and with no successor the
+                // module exits with the instruction pointer set to it
+                break;
+            }
             let has_next_instruction = !analysis.no_next_instruction;
             current_address = cpu.eip;
 
@@ -605,7 +636,7 @@ fn jit_find_basic_blocks(
                     // conditional jump: continue at next and continue at jump target
 
                     let jump_target = if is_32 {
-                        current_virt_addr + offset
+                        current_virt_addr.wrapping_add(offset)
                     }
                     else {
                         cpu.cs_offset as i32
@@ -626,6 +657,7 @@ fn jit_find_basic_blocks(
                         next_block_addr,
                         next_block_branch_taken_addr: follow_jump(
                             jump_target,
+                            &translate,
                             ctx,
                             &mut pages,
                             &mut page_blacklist,
@@ -649,7 +681,7 @@ fn jit_find_basic_blocks(
                     // non-conditional jump: continue at jump target
 
                     let jump_target = if is_32 {
-                        current_virt_addr + offset
+                        current_virt_addr.wrapping_add(offset)
                     }
                     else {
                         cpu.cs_offset as i32
@@ -665,6 +697,7 @@ fn jit_find_basic_blocks(
                     current_block.ty = BasicBlockType::Normal {
                         next_block_addr: follow_jump(
                             jump_target,
+                            &translate,
                             ctx,
                             &mut pages,
                             &mut page_blacklist,
@@ -676,6 +709,10 @@ fn jit_find_basic_blocks(
                         jump_offset_is_32: is_32,
                     };
 
+                    break;
+                },
+                AnalysisType::Unsupported => {
+                    dbg_assert!(false, "handled before the instruction is counted");
                     break;
                 },
                 AnalysisType::BlockBoundary => {
@@ -716,7 +753,11 @@ fn jit_find_basic_blocks(
             }
         }
 
-        dbg_assert!(current_block.number_of_instructions > 0);
+        if current_block.number_of_instructions == 0 {
+            // Empty basic block, don't insert: 64-bit code that starts with an instruction the jit
+            // leaves to the interpreter
+            continue;
+        }
 
         let previous_block = basic_blocks
             .range(..current_block.addr)
@@ -811,7 +852,7 @@ pub fn jit_force_generate_unsafe(virt_addr: i32) {
         "cannot force compile near end of page"
     );
     jit_increase_hotness_and_maybe_compile(
-        virt_addr,
+        virt_addr as u32 as i64,
         cpu::translate_address_read(virt_addr).unwrap(),
         cpu::get_seg_cs() as u32,
         cpu::get_state_flags(),
@@ -823,7 +864,7 @@ pub fn jit_force_generate_unsafe(virt_addr: i32) {
 #[inline(never)]
 fn jit_analyze_and_generate(
     ctx: &mut JitState,
-    virt_entry_point: i32,
+    virt_entry_point: i64,
     phys_entry_point: u32,
     cs_offset: u32,
     state_flags: CachedStateFlags,
@@ -871,14 +912,15 @@ fn jit_analyze_and_generate(
     };
 
     dbg_assert!(
-        cpu::translate_address_read_no_side_effects(virt_entry_point).unwrap() == phys_entry_point
+        cpu::translate_address_read_no_side_effects64(virt_entry_point).unwrap()
+            == phys_entry_point
     );
     let virt_page = Page::page_of(virt_entry_point as u32);
     let entry_points: HashSet<i32> = entry_points
         .iter()
         .map(|e| virt_page.to_address() as i32 | *e as i32)
         .collect();
-    let basic_blocks = jit_find_basic_blocks(ctx, entry_points, cpu.clone());
+    let basic_blocks = jit_find_basic_blocks(ctx, entry_points, cpu.clone(), page);
 
     let mut pages = HashSet::new();
 
@@ -1112,20 +1154,15 @@ pub fn codegen_finalize_finished(
     }
 
     for i in 0..unsafe { cpu::valid_tlb_entries_count } {
-        let page = unsafe { cpu::valid_tlb_entries[i as usize] };
-        // tlb_code covers only the low slots. In 64-bit mode the jit compiles nothing, so a page
-        // in the high half never has code of its own, and its slot index - which is a fold of the
-        // page number rather than the page itself - does not index tlb_code.
-        if page as usize >= cpu::TLB_LOW_SLOTS {
-            continue;
-        }
-        let entry = unsafe { cpu::tlb_data[page as usize] };
+        let slot = unsafe { cpu::valid_tlb_entries[i as usize] };
+        let entry = unsafe { cpu::tlb_data[slot as usize] };
         if 0 != entry {
             let tlb_physical_page = Page::of_u32(
-                (entry as u32 >> 12 ^ page as u32) - (unsafe { memory::mem8 } as u32 >> 12),
+                (entry as u32 >> 12 ^ cpu::tlb_slot_vpn_low(slot))
+                    - (unsafe { memory::mem8 } as u32 >> 12),
             );
             if compiled_pages.contains(&tlb_physical_page) {
-                update_tlb_code_ctx(&ctx, Page::of_u32(page as u32), tlb_physical_page);
+                update_tlb_code_ctx(&ctx, slot as u32, tlb_physical_page);
             }
         }
     }
@@ -1148,27 +1185,29 @@ pub fn codegen_finalize_finished(
     check_jit_state_invariants(&mut ctx);
 }
 
-pub fn update_tlb_code(virt_page: Page, phys_page: Page) {
-    update_tlb_code_ctx(&get_jit_state(), virt_page, phys_page)
+/// Point a tlb slot's compiled code at what exists for the physical page it now maps. A slot below
+/// 4 GiB is the virtual page itself; above, it is whichever page the slot's tag names.
+pub fn update_tlb_code(slot: u32, phys_page: Page) {
+    update_tlb_code_ctx(&get_jit_state(), slot, phys_page)
 }
 
-fn update_tlb_code_ctx(ctx: &JitState, virt_page: Page, phys_page: Page) {
-    if unsafe { cpu::tlb_data[virt_page.to_u32() as usize] } & (cpu::TLB_VALID | cpu::TLB_NO_EXEC)
+fn update_tlb_code_ctx(ctx: &JitState, slot: u32, phys_page: Page) {
+    if unsafe { cpu::tlb_data[slot as usize] } & (cpu::TLB_VALID | cpu::TLB_NO_EXEC)
         != cpu::TLB_VALID
     {
-        cpu::clear_tlb_code(virt_page.to_u32() as i32);
+        cpu::clear_tlb_code(slot as i32);
         return;
     }
 
     let info = match ctx.pages.get(&phys_page) {
         Some(info) => info,
         None => {
-            cpu::clear_tlb_code(virt_page.to_u32() as i32);
+            cpu::clear_tlb_code(slot as i32);
             return;
         },
     };
 
-    let c = match unsafe { cpu::tlb_code[virt_page.to_u32() as usize] } {
+    let c = match unsafe { cpu::tlb_code[slot as usize] } {
         None => {
             let state_table = [u16::MAX; 0x1000];
             unsafe {
@@ -1177,7 +1216,7 @@ fn update_tlb_code_ctx(ctx: &JitState, virt_page: Page, phys_page: Page) {
                     state_flags: info.state_flags,
                     state_table,
                 })));
-                cpu::tlb_code[virt_page.to_u32() as usize] = Some(c);
+                cpu::tlb_code[slot as usize] = Some(c);
                 c.as_mut()
             }
         },
@@ -1206,12 +1245,18 @@ fn jit_generate_module(
 ) -> Vec<(u32, u16)> {
     builder.reset();
 
-    let mut register_locals = (0..8)
-        .map(|i| {
-            builder.load_fixed_i32(global_pointers::get_reg32_offset(i));
-            builder.set_new_local()
-        })
-        .collect();
+    // 64-bit code keeps its registers in memory; see jit64.rs
+    let mut register_locals = if state_flags.is_64() {
+        Vec::new()
+    }
+    else {
+        (0..8)
+            .map(|i| {
+                builder.load_fixed_i32(global_pointers::get_reg32_offset(i));
+                builder.set_new_local()
+            })
+            .collect()
+    };
 
     builder.const_i32(0);
     let instruction_counter = builder.set_new_local();
@@ -1328,6 +1373,11 @@ fn jit_generate_module(
                         codegen::gen_profiler_stat_increment(ctx.builder, stat::DIRECT_EXIT);
                         ctx.builder.br(ctx.exit_label);
                     },
+                    BasicBlockType::AbsoluteEip if state_flags.is_64() => {
+                        // jit_find_cache_entry_in_page knows only 32-bit addresses
+                        codegen::gen_debug_track_jit_exit(ctx.builder, block.last_instruction_addr);
+                        ctx.builder.br(ctx.exit_label);
+                    },
                     BasicBlockType::AbsoluteEip => {
                         // Check if we can stay in this module, if not exit
                         codegen::gen_get_eip(ctx.builder);
@@ -1352,7 +1402,7 @@ fn jit_generate_module(
                             codegen::gen_set_eip_low_bits_and_jump_rel32(
                                 ctx.builder,
                                 block.end_addr as i32 & 0xFFF,
-                                jump_offset,
+                                jump_offset, state_flags.is_64()
                             );
                         }
                         else {
@@ -1381,7 +1431,7 @@ fn jit_generate_module(
                                 codegen::gen_set_eip_low_bits_and_jump_rel32(
                                     ctx.builder,
                                     block.end_addr as i32 & 0xFFF,
-                                    jump_offset,
+                                    jump_offset, state_flags.is_64()
                                 );
                             }
                             else {
@@ -1518,7 +1568,7 @@ fn jit_generate_module(
                                         codegen::gen_set_eip_low_bits_and_jump_rel32(
                                             ctx.builder,
                                             block.end_addr as i32 & 0xFFF,
-                                            jump_offset,
+                                            jump_offset, state_flags.is_64()
                                         );
                                     }
                                     else {
@@ -1643,7 +1693,7 @@ fn jit_generate_module(
                                         codegen::gen_set_eip_low_bits_and_jump_rel32(
                                             ctx.builder,
                                             block.end_addr as i32 & 0xFFF,
-                                            jump_offset,
+                                            jump_offset, state_flags.is_64()
                                         );
                                     }
                                     else {
@@ -1712,7 +1762,7 @@ fn jit_generate_module(
                                     codegen::gen_set_eip_low_bits_and_jump_rel32(
                                         ctx.builder,
                                         block.end_addr as i32 & 0xFFF,
-                                        jump_offset,
+                                        jump_offset, state_flags.is_64()
                                     );
                                 }
                                 else {
@@ -2050,7 +2100,12 @@ fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
         ctx.start_of_current_instruction = ctx.cpu.eip;
         let start_eip = ctx.cpu.eip;
         let mut instruction_flags = 0;
-        jit_instructions::jit_instruction(ctx, &mut instruction_flags);
+        if ctx.cpu.state_flags.is_64() {
+            jit64::jit_instruction64(ctx, &mut instruction_flags);
+        }
+        else {
+            jit_instructions::jit_instruction(ctx, &mut instruction_flags);
+        }
         let end_eip = ctx.cpu.eip;
 
         let instruction_length = end_eip - start_eip;
@@ -2088,7 +2143,7 @@ fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
 }
 
 pub fn jit_increase_hotness_and_maybe_compile(
-    virt_address: i32,
+    virt_address: i64,
     phys_address: u32,
     cs_offset: u32,
     state_flags: CachedStateFlags,
@@ -2117,7 +2172,7 @@ pub fn jit_increase_hotness_and_maybe_compile(
             return;
         }
         // only try generating if we're in the correct address space
-        if cpu::translate_address_read_no_side_effects(virt_address) == Ok(phys_address) {
+        if cpu::translate_address_read_no_side_effects64(virt_address) == Ok(phys_address) {
             *hotness = 0;
             jit_analyze_and_generate(&mut ctx, virt_address, phys_address, cs_offset, state_flags)
         }
@@ -2153,12 +2208,6 @@ fn free_wasm_table_index(ctx: &mut JitState, wasm_table_index: WasmTableIndex) {
 
         for i in 0..unsafe { cpu::valid_tlb_entries_count } {
             let page = unsafe { cpu::valid_tlb_entries[i as usize] };
-            // tlb_code covers only the low slots. In 64-bit mode the jit compiles nothing, so a
-            // page in the high half never has code of its own, and its slot index - which is a
-            // fold of the page number rather than the page itself - does not index tlb_code.
-            if page as usize >= cpu::TLB_LOW_SLOTS {
-                continue;
-            }
             unsafe {
                 match cpu::tlb_code[page as usize] {
                     None => {},
@@ -2182,6 +2231,12 @@ fn free_wasm_table_index(ctx: &mut JitState, wasm_table_index: WasmTableIndex) {
 }
 
 /// Register a write in this page: Delete all present code
+/// How many times a page with compiled code or entry points has been written to. Compiled 64-bit
+/// code compares it across each instruction it hands to the interpreter, since a write there can
+/// invalidate the very module that is running.
+static mut CODE_WRITES: u32 = 0;
+pub fn code_writes() -> u32 { unsafe { CODE_WRITES } }
+
 fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
     let mut did_have_code = false;
 
@@ -2222,16 +2277,11 @@ fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
 
             for i in 0..unsafe { cpu::valid_tlb_entries_count } {
                 let page = unsafe { cpu::valid_tlb_entries[i as usize] };
-                // tlb_code covers only the low slots. In 64-bit mode the jit compiles nothing, so a
-                // page in the high half never has code of its own, and its slot index - which is a
-                // fold of the page number rather than the page itself - does not index tlb_code.
-                if page as usize >= cpu::TLB_LOW_SLOTS {
-                    continue;
-                }
                 let entry = unsafe { cpu::tlb_data[page as usize] };
                 if 0 != entry {
                     let tlb_physical_page = Page::of_u32(
-                        (entry as u32 >> 12 ^ page as u32) - (unsafe { memory::mem8 } as u32 >> 12),
+                        (entry as u32 >> 12 ^ cpu::tlb_slot_vpn_low(page))
+                            - (unsafe { memory::mem8 } as u32 >> 12),
                     );
                     match unsafe { cpu::tlb_code[page as usize] } {
                         None => {},
@@ -2284,6 +2334,7 @@ fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
     dbg_assert!(!jit_page_has_code_ctx(ctx, page));
 
     if did_have_code {
+        unsafe { CODE_WRITES = CODE_WRITES.wrapping_add(1) };
         cpu::tlb_set_has_code(page, false);
     }
 
