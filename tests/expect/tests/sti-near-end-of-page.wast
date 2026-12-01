@@ -20,6 +20,8 @@
   (type $t18 (func (param i32 i64 i32)))
   (type $t19 (func (param i32 i64 i32) (result i32)))
   (type $t20 (func (param i32 i64 i64 i32) (result i32)))
+  (import "e" "debug_clear_in_jit" (func $e.debug_clear_in_jit (type $t0)))
+  (import "e" "instr_FB" (func $e.instr_FB (type $t0)))
   (import "e" "exit_jit" (func $e.exit_jit (type $t0)))
   (import "e" "m" (memory {normalised output}))
   (func $f (export "f") (type $t1) (param $p0 i32)
@@ -64,18 +66,76 @@
               (i32.add
                 (get_local $l8)
                 (i32.const 1)))
+            (set_local $l8
+              (i32.add
+                (get_local $l8)
+                (i32.const 1)))
+            (i64.store
+              (i32.const 280)
+              (i64.or
+                (i64.and
+                  (i64.load
+                    (i32.const 272))
+                  (i64.const -4096))
+                (i64.const 4079)))
             (i64.store
               (i32.const 272)
-              (i64.extend_u/i32
-                (i32.add
-                  (i32.wrap/i64
-                    (i64.or
-                      (i64.and
-                        (i64.load
-                          (i32.const 272))
-                        (i64.const -4096))
-                      (i64.const 5)))
-                  (i32.const 4074))))
+              (i64.or
+                (i64.and
+                  (i64.load
+                    (i32.const 272))
+                  (i64.const -4096))
+                (i64.const 4080)))
+            (i32.store
+              (i32.const 128)
+              (get_local $l0))
+            (i32.store
+              (i32.const 136)
+              (get_local $l1))
+            (i32.store
+              (i32.const 144)
+              (get_local $l2))
+            (i32.store
+              (i32.const 152)
+              (get_local $l3))
+            (i32.store
+              (i32.const 160)
+              (get_local $l4))
+            (i32.store
+              (i32.const 168)
+              (get_local $l5))
+            (i32.store
+              (i32.const 176)
+              (get_local $l6))
+            (i32.store
+              (i32.const 184)
+              (get_local $l7))
+            (call $e.debug_clear_in_jit)
+            (call $e.instr_FB)
+            (set_local $l0
+              (i32.load
+                (i32.const 128)))
+            (set_local $l1
+              (i32.load
+                (i32.const 136)))
+            (set_local $l2
+              (i32.load
+                (i32.const 144)))
+            (set_local $l3
+              (i32.load
+                (i32.const 152)))
+            (set_local $l4
+              (i32.load
+                (i32.const 160)))
+            (set_local $l5
+              (i32.load
+                (i32.const 168)))
+            (set_local $l6
+              (i32.load
+                (i32.const 176)))
+            (set_local $l7
+              (i32.load
+                (i32.const 184)))
             (br $B0))
           (unreachable)))
       (i32.store
